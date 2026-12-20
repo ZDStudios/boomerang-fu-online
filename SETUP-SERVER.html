@@ -1,0 +1,101 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Boomerang Fu Online: set up a server</title>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<style>
+  :root { --teal:#2e8a91; --ink:#4a1e4a; --cream:#faf6ef; --sky:#cfeaf2; }
+  * { box-sizing:border-box; }
+  body { margin:0; font:17px/1.55 "Segoe UI", system-ui, sans-serif; color:#2b2230; background:var(--cream); }
+  header { background:linear-gradient(135deg,#3cb0c2,#2e8a91); color:#fff; padding:42px 24px 34px; text-align:center; }
+  header h1 { margin:0 0 6px; font-size:2.1rem; letter-spacing:.3px; }
+  header p { margin:0; opacity:.92; }
+  main { max-width:820px; margin:0 auto; padding:26px 22px 70px; }
+  h2 { color:var(--ink); margin:38px 0 8px; font-size:1.35rem; }
+  h2 span { display:inline-block; background:var(--teal); color:#fff; width:1.9em; height:1.9em; line-height:1.9em; text-align:center; border-radius:50%; margin-right:.5em; font-size:.85em; }
+  .card { background:#fff; border-radius:16px; padding:18px 22px; box-shadow:0 2px 0 rgba(74,30,74,.08); margin:12px 0; }
+  code, pre { font-family:Consolas, "Cascadia Mono", monospace; background:#f0ebf2; border-radius:6px; }
+  code { padding:1px 6px; }
+  pre { padding:12px 16px; overflow:auto; }
+  .note { border-left:5px solid #e8b13c; background:#fff7e0; padding:10px 16px; border-radius:6px; margin:14px 0; }
+  table { border-collapse:collapse; width:100%; } td,th { text-align:left; padding:6px 10px; border-bottom:1px solid #eadff0; }
+  a { color:var(--teal); }
+</style>
+</head>
+<body>
+<header>
+  <h1>Run your own Boomerang Fu server</h1>
+  <p>A tiny relay that your friends connect to. It takes about 10 minutes.</p>
+</header>
+<main>
+
+<div class="card">
+  <b>What is it?</b> The mod needs one always-on program, the <i>relay</i>, to introduce players to each other and pass
+  their moves around. It is a single small container. It does not run the game itself, so even a cheap server or a Raspberry Pi is plenty.
+  Whoever runs it chooses a <b>server PIN</b>; every player types the same PIN into the game once.
+</div>
+
+<h2><span>1</span>What you need</h2>
+<div class="card">
+  <ul>
+    <li>A computer that stays on (a VPS, a home server, a mini PC) with <b>Docker</b>, or a <b>Coolify</b> install.</li>
+    <li>A way to reach it from the internet: a public IP, or a port forward on your router.</li>
+    <li>Optional but handy: a free name from <a href="https://www.duckdns.org">duckdns.org</a> so friends type a name, not numbers.</li>
+  </ul>
+</div>
+
+<h2><span>2</span>Start the relay</h2>
+<div class="card">
+  <b>With Coolify</b>
+  <ol>
+    <li>Put the <code>server</code> folder from the mod's source in a Git repository (it is self-contained).</li>
+    <li>In Coolify: <b>New Resource &rarr; Docker Compose</b>, pick that repo, set <i>Base Directory</i> to the folder with <code>docker-compose.yml</code>.</li>
+    <li>Open <b>Environment Variables</b> and add <code>SERVER_PIN</code> = a secret of 8+ characters, for example <code>maple-otter-4471</code>.</li>
+    <li>Deploy. Coolify's web proxy only speaks HTTP, so the compose file publishes the game port straight to the host.</li>
+  </ol>
+  <b>With plain Docker</b>
+<pre>cd server
+echo SERVER_PIN=maple-otter-4471 &gt; .env
+docker compose up -d --build</pre>
+  The relay logs <code>server PIN required</code> when it is protected. If you see a warning that no PIN is set, anyone who finds the port can use it.
+</div>
+
+<h2><span>3</span>Open the port</h2>
+<div class="card">
+  The default port is <code>2846</code> and it needs <b>both TCP and UDP</b>.
+  <table>
+    <tr><th>Where</th><th>What to do</th></tr>
+    <tr><td>Server firewall / cloud firewall</td><td>Allow <code>2846/tcp</code> and <code>2846/udp</code> in.</td></tr>
+    <tr><td>Home router</td><td>Port-forward <code>2846</code> TCP and UDP to the server's <i>local</i> address (like <code>192.168.1.50</code>). Give the server a fixed address in your router so it can't change.</td></tr>
+    <tr><td>DuckDNS / Cloudflare</td><td>The record must be <b>DNS-only</b> (not proxied), because the game traffic isn't HTTP.</td></tr>
+  </table>
+  <div class="note">If you only want to play with friends on a private network, a tool like Tailscale also works: use the server's Tailscale address and skip the port forward.</div>
+</div>
+
+<h2><span>4</span>Connect from the game</h2>
+<div class="card">
+  <ol>
+    <li>Start the game &rarr; <b>Start</b> &rarr; <b>Online Multiplayer</b>.</li>
+    <li>Server: <code>your-name.duckdns.org:2846</code> &nbsp; PIN: the one you chose &nbsp; Name: anything.</li>
+    <li><b>Connect</b>, then <b>Create lobby</b> (public ones show up in the lobby list for everyone on your server) or <b>Join with code</b>.</li>
+  </ol>
+  The mod remembers the address and PIN. They live in <code>BepInEx\config\com.bfonline.relay.cfg</code>.
+</div>
+
+<h2><span>5</span>If it doesn't connect</h2>
+<div class="card">
+  <ul>
+    <li><b>"wrong server PIN"</b>: the PIN must match <code>SERVER_PIN</code> exactly. Five wrong tries from one address blocks it for 10 minutes.</li>
+    <li><b>Times out / can't connect</b>: the port isn't reachable. Check the firewall and the router forward (<i>both</i> TCP and UDP).</li>
+    <li><b>Connects, but the ping never shows or movement is missing</b>: TCP is open but UDP isn't.</li>
+    <li><b>"protocol" message</b>: you and the server run different mod versions. Update the older one.</li>
+    <li>The relay reports health at <code>http://server:8080/healthz</code> inside the container, and <code>/stats</code> shows lobbies and traffic.</li>
+  </ul>
+</div>
+
+<div class="note"><b>Good to know:</b> the PIN is checked with a challenge, so it is never sent over the network, but game traffic itself is not encrypted. It is built for friends, not for secrets.</div>
+
+</main>
+</body>
+</html>

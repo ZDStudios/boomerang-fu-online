@@ -1,0 +1,10 @@
+# build output
+**/bin/
+**/obj/
+build/
+dist/
+installer/payload.zip
+# local secrets / scratch
+.env
+*.log
+boot.config.original

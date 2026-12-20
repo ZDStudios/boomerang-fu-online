@@ -1,0 +1,17 @@
+# Coolify: New Resource -> Docker Compose (or "Docker Compose Empty"), point at this folder.
+# The game needs BOTH TCP and UDP on the same port, so they are published explicitly.
+# (Coolify's HTTP proxy only handles HTTP, so these ports bypass it on purpose.)
+services:
+  bfrelay:
+    build: .
+    restart: unless-stopped
+    environment:
+      # REQUIRED for a public server: the PIN players type into the mod. In Coolify set SERVER_PIN under
+      # "Environment Variables" (it is passed through from there); locally put it in a .env file.
+      SERVER_PIN: "${SERVER_PIN:-}"
+      PORT: "2846"
+      HTTP_PORT: "8080"
+      MAX_ROOMS: "500"
+    ports:
+      - "2846:2846/tcp"
+      - "2846:2846/udp"
