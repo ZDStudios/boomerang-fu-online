@@ -70,6 +70,10 @@ namespace BFOnline.Net
         private float _rtt;
         private readonly Stopwatch _clock = Stopwatch.StartNew();
         private int _gen;
+        private bool _wsMode;
+        private WsStream _wsConn;
+        /// <summary>True when connected over a WebSocket (Quick Play) instead of raw TCP + UDP.</summary>
+        public bool IsWebSocket { get { return _wsMode; } }
         private string _name = "Player", _pin = "";
         public string LastError { get; private set; }
 
@@ -78,6 +82,7 @@ namespace BFOnline.Net
         public void Connect(string host, int port, string playerName, string pin = "")
         {
             if (Connecting || Connected) return;
+            _wsMode = false;
             Connecting = true;
             LastError = null;
             _name = playerName ?? "Player";
@@ -85,6 +90,42 @@ namespace BFOnline.Net
             _stop = false;
             int gen = ++_gen;
             new Thread(() => ConnectThread(gen, host, port, playerName)) { IsBackground = true, Name = "bf-tcp" }.Start();
+        }
+
+        /// <summary>Connect over a WebSocket (ws:// or wss://), e.g. through a Cloudflare quick tunnel. All traffic uses this one connection.</summary>
+        public void ConnectWebSocket(string url, string playerName, string pin = "")
+        {
+            if (Connecting || Connected) return;
+            Connecting = true;
+            LastError = null;
+            _name = playerName ?? "Player";
+            _pin = pin ?? "";
+            _stop = false;
+            int gen = ++_gen;
+            new Thread(() => ConnectWsThread(gen, url)) { IsBackground = true, Name = "bf-ws" }.Start();
+        }
+
+        private void ConnectWsThread(int gen, string url)
+        {
+            try
+            {
+                var uri = new Uri(url);
+                bool tls = uri.Scheme == "wss" || uri.Scheme == "https";
+                int port = uri.Port > 0 ? uri.Port : (tls ? 443 : 80);
+                string path = string.IsNullOrEmpty(uri.AbsolutePath) || uri.AbsolutePath == "/" ? "/ws" : uri.AbsolutePath;
+                var ws = WsStream.Connect(uri.Host, port, tls, path);
+                if (gen != _gen) { ws.Close(); return; }
+                _wsMode = true;
+                _wsConn = ws;
+                _sendQ = new BlockingCollection<byte[]>(new ConcurrentQueue<byte[]>(), 512);
+                var q = _sendQ;
+                new Thread(() => WriterLoop(gen, q)) { IsBackground = true, Name = "bf-ws-w" }.Start();
+                ReaderLoop(gen, null);
+            }
+            catch (Exception e)
+            {
+                if (gen == _gen) Teardown(e.Message, raise: true);
+            }
         }
 
         public void Disconnect()
@@ -112,6 +153,14 @@ namespace BFOnline.Net
         /// <summary>Unreliable broadcast over UDP. Silently dropped until the UDP path is bound.</summary>
         public void SendUnreliable(ByteWriter payload)
         {
+            if (_wsMode)
+            {
+                // No UDP through a tunnel: realtime data rides the same WebSocket as everything else.
+                var q = _sendQ;
+                if (q == null || !_udpReady || payload.Length > Proto.MaxUdpPayload) return;
+                try { q.TryAdd(Frame(Proto.cData, payload)); } catch (InvalidOperationException) { }
+                return;
+            }
             var s = _udp;
             if (s == null || !_udpReady || payload.Length > Proto.MaxUdpPayload) return;
             var pkt = new byte[9 + payload.Length];
@@ -180,31 +229,55 @@ namespace BFOnline.Net
                 var lastBeat = _clock.ElapsedMilliseconds;
                 while (gen == _gen && !_stop)
                 {
-                    if (q.TryTake(out var frame, 5000))
+                    if (q.TryTake(out var frame, _wsMode ? 1000 : 5000))
                     {
-                        _ns.Write(frame, 0, frame.Length);
+                        WriteRaw(frame);
                     }
-                    else if (_clock.ElapsedMilliseconds - lastBeat > 9000)
+                    int beatEvery = _wsMode ? 1000 : 9000;
+                    if (_clock.ElapsedMilliseconds - lastBeat > beatEvery)
                     {
                         lastBeat = _clock.ElapsedMilliseconds;
-                        var hb = Frame(Proto.cPing, new ByteWriter());
-                        _ns.Write(hb, 0, hb.Length);
+                        // Over a WebSocket there is no UDP ping, so the heartbeat doubles as the latency probe.
+                        var pw = new ByteWriter(4);
+                        if (_wsMode) pw.U32((uint)_clock.ElapsedMilliseconds);
+                        WriteRaw(Frame(Proto.cPing, pw));
                     }
                 }
             }
             catch (Exception e) { if (gen == _gen) Teardown(e.Message, raise: true); }
         }
 
+        /// <summary>Send one frame (in TCP form: u16 length | type | payload) on whichever transport is in use.</summary>
+        private void WriteRaw(byte[] frame)
+        {
+            if (_wsMode) _wsConn.WriteBinary(frame, 2, frame.Length - 2);   // a WebSocket message needs no length prefix
+            else _ns.Write(frame, 0, frame.Length);
+        }
+
+        /// <summary>Read one frame body (type | payload).</summary>
+        private byte[] ReadBody()
+        {
+            if (_wsMode)
+            {
+                var m = _wsConn.ReadMessage();
+                if (m.Length < 1) throw new System.IO.InvalidDataException("empty message");
+                return m;
+            }
+            var hdr = new byte[2];
+            ReadExact(hdr, 2);
+            int len = hdr[0] | (hdr[1] << 8);
+            if (len < 1 || len > 16 * 1024) throw new System.IO.InvalidDataException("bad frame");
+            var body = new byte[len];
+            ReadExact(body, len);
+            return body;
+        }
+
         private void ReaderLoop(int gen, IPEndPoint serverEp)
         {
-            var hdr = new byte[2];
             while (gen == _gen && !_stop)
             {
-                ReadExact(hdr, 2);
-                int len = hdr[0] | (hdr[1] << 8);
-                if (len < 1 || len > 16 * 1024) throw new System.IO.InvalidDataException("bad frame");
-                var body = new byte[len];
-                ReadExact(body, len);
+                var body = ReadBody();
+                int len = body.Length;
                 byte type = body[0];
                 var r = new ByteReader(body, 1, len - 1);
 
@@ -248,7 +321,7 @@ namespace BFOnline.Net
                     case Proto.sWelcome:
                         r.U32();
                         _token = r.U64();
-                        StartUdp(gen, serverEp);
+                        if (_wsMode) _udpReady = true; else StartUdp(gen, serverEp);
                         _mainQ.Enqueue(() => { Connecting = false; Connected = true; Connected_?.Invoke(); });
                         break;
 
@@ -289,6 +362,24 @@ namespace BFOnline.Net
                             _mainQ.Enqueue(() => { Lobbies = list; LobbyListChanged?.Invoke(); });
                             break;
                         }
+
+                    case Proto.sData:
+                        {
+                            int from = r.U8();
+                            var data = new byte[r.Remaining];
+                            Buffer.BlockCopy(body, len - data.Length, data, 0, data.Length);
+                            _udpQ.Enqueue(new UdpIn { Slot = from, Data = data });
+                            break;
+                        }
+
+                    case Proto.sPong:
+                        if (_wsMode && r.Remaining >= 4)
+                        {
+                            uint sent = r.U32();
+                            float rtt = (uint)_clock.ElapsedMilliseconds - sent;
+                            _rtt = _rtt <= 0 ? rtt : _rtt * 0.8f + rtt * 0.2f;
+                        }
+                        break;
 
                     case Proto.sError:
                         { string msg = r.Str(); _mainQ.Enqueue(() => { LastError = msg; Error?.Invoke(msg); }); break; }
@@ -414,8 +505,9 @@ namespace BFOnline.Net
             try { _udp?.Close(); } catch { }
             try { _ns?.Close(); } catch { }
             try { _tcp?.Close(); } catch { }
+            try { _wsConn?.Close(); } catch { }
             try { _sendQ?.CompleteAdding(); } catch { }
-            _udp = null; _ns = null; _tcp = null; _sendQ = null;
+            _udp = null; _ns = null; _tcp = null; _sendQ = null; _wsConn = null;
             _mainQ.Enqueue(() =>
             {
                 bool was = Connected || Connecting;

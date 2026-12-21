@@ -1,16 +1,26 @@
 <#
   Builds the one-click release:  dist\BoomerangFuOnline-v<version>.zip
     - compiles the plugin (needs the game installed: it references the game's DLLs)
+    - compiles the relay server (needs Go) to bfrelay.exe: bundled for Quick Play, and also a release asset
     - fetches a pristine BepInEx 5 (cached in build\cache)
     - packs BepInEx + plugin + server guide into installer\payload.zip, embedded in the setup exe
     - builds BoomerangFuOnline-Setup.exe and zips it with the README and the server source
 #>
-param([string]$Version = '0.2.0')
+param([string]$Version = '0.4.0')
 $ErrorActionPreference = 'Stop'
 $root  = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 $build = Join-Path $root 'build'; $stage = Join-Path $build 'stage'; $cache = Join-Path $build 'cache'; $dist = Join-Path $root 'dist'
 Remove-Item $stage -Recurse -Force -ErrorAction SilentlyContinue
 New-Item -ItemType Directory -Force $stage, $cache, $dist | Out-Null
+
+Write-Host '0/5 building relay (bfrelay.exe)'
+$relay = Join-Path $build 'bfrelay.exe'
+Push-Location (Join-Path $root 'server')
+try {
+  $env:GOOS = 'windows'; $env:GOARCH = 'amd64'; $env:CGO_ENABLED = '0'
+  go build -trimpath -ldflags '-s -w' -o $relay .
+  if ($LASTEXITCODE -ne 0) { throw 'relay build failed' }
+} finally { Remove-Item Env:GOOS, Env:GOARCH, Env:CGO_ENABLED -ErrorAction SilentlyContinue; Pop-Location }
 
 Write-Host '1/5 building plugin'
 dotnet build (Join-Path $root 'plugin') -c Release --nologo -v q
@@ -36,6 +46,7 @@ Write-Host '3/5 staging mod files'
 $plug = Join-Path $stage 'BepInEx\plugins\BoomerangFuOnline'; New-Item -ItemType Directory -Force $plug | Out-Null
 Copy-Item (Join-Path $root 'plugin\bin\Release\netstandard2.1\BoomerangFuOnline.dll') $plug
 Copy-Item (Join-Path $root 'SETUP-SERVER.html') $plug
+Copy-Item $relay $plug   # Quick Play's local server
 
 Write-Host '4/5 payload.zip'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -57,9 +68,10 @@ Copy-Item $exe $pkg
 Copy-Item (Join-Path $root 'SETUP-SERVER.html') $pkg
 Copy-Item (Join-Path $root 'release-README.txt') (Join-Path $pkg 'README.txt')
 $srv = Join-Path $pkg 'server-source'; New-Item -ItemType Directory -Force $srv | Out-Null
-foreach ($f in 'Dockerfile','docker-compose.yml','.dockerignore','go.mod','main.go','proto.go','server.go') { Copy-Item (Join-Path $root "server\$f") $srv }
+foreach ($f in 'Dockerfile','docker-compose.yml','.dockerignore','go.mod','main.go','proto.go','server.go','ws.go','transport.go') { Copy-Item (Join-Path $root "server\$f") $srv }
 $out = Join-Path $dist "BoomerangFuOnline-v$Version.zip"; Remove-Item $out -ErrorAction SilentlyContinue
 Compress-Archive -Path (Join-Path $pkg '*') -DestinationPath $out
 Copy-Item $exe $dist -Force
+Copy-Item $relay $dist -Force   # attach to the GitHub release too: Quick Play falls back to downloading it from there
 Write-Host "`nDone: $out"
-Get-Item $out, (Join-Path $dist 'BoomerangFuOnline-Setup.exe') | ForEach-Object { '{0}  {1:N0} KB' -f $_.Name, ($_.Length/1KB) }
+Get-Item $out, (Join-Path $dist 'BoomerangFuOnline-Setup.exe'), (Join-Path $dist 'bfrelay.exe') | ForEach-Object { '{0}  {1:N0} KB' -f $_.Name, ($_.Length/1KB) }

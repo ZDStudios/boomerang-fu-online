@@ -4,6 +4,7 @@ using System.Linq;
 using System.Text.RegularExpressions;
 using BFOnline.Game;
 using BFOnline.Net;
+using BFOnline.Quick;
 using BoomerangFu.Common.Helpers;
 using DG.Tweening;
 using TMPro;
@@ -51,6 +52,13 @@ namespace BFOnline.Menu
         private static string _server, _pin, _name, _lobbyName, _code = "";
         private static bool _public = true;
         private static int _maxPlayers = 4;
+
+        // Quick Play
+        private static bool _quickSession;            // we are in (or entering) a Quick Play game
+        private static string _quickPin, _quickCode = "";
+        private static QuickState _lastQuickState = QuickState.Idle;
+        private static bool _quickConnecting;
+        private static float _quickRevertAt = -1f;
 
         private static readonly Color Cream = new Color(1f, 0.98f, 0.965f);
         private static readonly Color Ink = new Color(0.286f, 0.118f, 0.290f);
@@ -144,6 +152,7 @@ namespace BFOnline.Menu
 
             if (_main == null || !_main.gameObject.activeInHierarchy) { HardReset(); return; }
 
+            TickQuick();
             if (Input.GetKeyDown(KeyCode.Escape) && !_typing) BackPressed();
 
             if (_page == "browse" && Time.unscaledTime >= _nextListPoll && Online.Client.Connected)
@@ -261,7 +270,14 @@ namespace BFOnline.Menu
             _subscribed = true;
             var c = Online.Client;
             c.Connected_ += () => { if (IsOpen && (_page == "server")) Go("lobbies", true); };
-            c.Disconnected += why => { if (IsOpen) { SetStatus("Disconnected: " + why, true); if (_page != "server" && _page != "mode") Go("server", true, keepStatus: true); } };
+            c.Disconnected += why =>
+            {
+                if (!IsOpen) return;
+                _quickConnecting = false;
+                SetStatus(_quickSession ? "Couldn't connect: " + why : "Disconnected: " + why, true);
+                if (_quickSession) { QuickPlay.Stop(); if (_page != "mode" && _page != "online" && _page != "quick" && _page != "quickjoin") Go("quick", true, keepStatus: true); else if (_page == "quickjoin") Refresh(); }
+                else if (_page != "server" && _page != "mode" && _page != "online") Go("server", true, keepStatus: true);
+            };
             c.RoomChanged += () =>
             {
                 if (!IsOpen) return;
@@ -315,6 +331,11 @@ namespace BFOnline.Menu
                 case "joincode": PageJoinCode(); break;
                 case "room": PageRoom(); break;
                 case "map": PageMap(); break;
+                case "online": PageOnline(); break;
+                case "quickinstall": PageQuickInstall(); break;
+                case "quick": PageQuick(); break;
+                case "quickhost": PageQuickHost(); break;
+                case "quickjoin": PageQuickJoin(); break;
             }
             FinishPage(animate, keep);
         }
@@ -330,12 +351,17 @@ namespace BFOnline.Menu
             switch (_page)
             {
                 case "mode": Close(); break;
-                case "server": Go("mode", true); break;
-                case "lobbies": Go("mode", true); break;
+                case "server": Go("online", true); break;
+                case "lobbies": Go("online", true); break;
                 case "browse":
                 case "create":
                 case "joincode": Go("lobbies", true); break;
                 case "map": Go("room", true); break;
+                case "online": Go("mode", true); break;
+                case "quickinstall":
+                case "quick": Go("online", true); break;
+                case "quickhost":
+                case "quickjoin": if (!QuickPlay.Busy) Go("quick", true); break;
                 case "room": break; // leaving a lobby is deliberate: use the Leave button
             }
         }
@@ -404,22 +430,133 @@ namespace BFOnline.Menu
             Button("Online Multiplayer", () =>
             {
                 if (Online.Client.InRoom) Go("room", true);
-                else if (Online.Client.Connected) Go("lobbies", true);
-                else Go("server", true);
+                else Go("online", true);
             });
             Button("Back", Close);
         }
 
+        // ---------------------------------------------------------------- Quick Play
+
+        /// <summary>The first online choice: Quick Play (recommended, free, no server) or a dedicated server.</summary>
+        private static void PageOnline()
+        {
+            Title("Play online");
+            Button("Quick Play  (recommended)", () => { _quickSession = true; Go(QuickPlay.IsInstalled ? "quick" : "quickinstall", true); }, size: 50f);
+            Label("Free and simple: host from your PC, friends join with a code", 30);
+            Button("Dedicated server", () =>
+            {
+                _quickSession = false;
+                if (Online.Client.Connected && !Online.Client.IsWebSocket) Go("lobbies", true); else Go("server", true);
+            }, size: 50f);
+            Label("Your own always-on server: lobby list, saved settings", 30);
+            Button("Back", () => Go("mode", true));
+        }
+
+        private static void PageQuickInstall()
+        {
+            Title("Quick Play");
+            Label("One-time setup: a small helper is downloaded from GitHub", 34);
+            Label("(about 55 MB, then you never need to do this again)", 30);
+            _status = Label(QuickPlay.State == QuickState.Failed ? QuickPlay.Failure : QuickPlay.Status, 36, error: QuickPlay.State == QuickState.Failed);
+            Button(QuickPlay.State == QuickState.Installing ? "Installing..." : "Install", () => { QuickPlay.BeginInstall(); Refresh(); }, interactable: !QuickPlay.Busy);
+            Button("Back", () => { if (!QuickPlay.Busy) Go("online", true); }, interactable: !QuickPlay.Busy);
+        }
+
+        private static void PageQuick()
+        {
+            Title("Quick Play");
+            _status = Label(_statusText, 34, error: _statusError);
+            Button("Host a game", () => Go("quickhost", true));
+            Button("Join with a code", () => Go("quickjoin", true));
+            Button("Back", () => Go("online", true));
+        }
+
+        private static void PageQuickHost()
+        {
+            Title("Host a game");
+            if (string.IsNullOrEmpty(_quickPin)) _quickPin = QuickPlay.RandomPin();
+            bool busy = QuickPlay.Busy || _quickConnecting;
+            _status = Label(QuickPlay.State == QuickState.Failed ? QuickPlay.Failure : (busy ? QuickPlay.Status : (_statusText.Length > 0 ? _statusText : "Pick a PIN for your friends, then start")), 34, error: QuickPlay.State == QuickState.Failed || _statusError);
+            TextField("PIN", _quickPin, false, 12, v => _quickPin = v);
+            TextField("Name", _name, false, 20, v => _name = v);
+            Button(busy ? "Starting..." : "Start game", DoQuickHost, interactable: !busy);
+            Button("Back", () => { if (!busy) Go("quick", true); }, interactable: !busy);
+        }
+
+        private static void PageQuickJoin()
+        {
+            Title("Join a game");
+            _status = Label(_statusText.Length > 0 ? _statusText : "Type or paste the code your friend gave you", 34, error: _statusError);
+            TextField("Code", _quickCode, false, 90, v => _quickCode = v);
+            TextField("Name", _name, false, 20, v => _name = v);
+            bool busy = Online.Client.Connecting;
+            Button(busy ? "Joining..." : "Join", DoQuickJoin, interactable: !busy);
+            Button("Back", () => Go("quick", true));
+        }
+
+        private static void DoQuickHost()
+        {
+            var pin = QuickPlay.CleanPin(_quickPin);
+            if (pin.Length < 4) { SetStatus("The PIN needs at least 4 letters or numbers", true); return; }
+            _quickPin = pin;
+            if (string.IsNullOrWhiteSpace(_name)) _name = "Player";
+            Plugin.PlayerName.Value = _name;
+            _quickConnecting = false; _lastQuickState = QuickState.Starting;
+            SetStatus("", false);
+            QuickPlay.BeginHost(pin);
+            Refresh();
+        }
+
+        private static void DoQuickJoin()
+        {
+            string url, pin, err;
+            if (!QuickPlay.TryParseCode(_quickCode, out url, out pin, out err)) { SetStatus(err, true); return; }
+            if (string.IsNullOrWhiteSpace(_name)) _name = "Player";
+            Plugin.PlayerName.Value = _name;
+            SetStatus("Connecting...", false);
+            _quickSession = true;
+            Online.Client.ConnectWebSocket(url, _name.Trim(), pin);
+            Refresh();
+        }
+
+        /// <summary>Per-frame follow-up of the background install / host start.</summary>
+        private static void TickQuick()
+        {
+            if (_quickRevertAt > 0 && Time.unscaledTime >= _quickRevertAt) { _quickRevertAt = -1f; if (_page == "room") RefreshRoom(); }
+
+            var st = QuickPlay.State;
+            if (_page == "quickinstall" || _page == "quickhost")
+            {
+                if (_status != null)
+                {
+                    string text = st == QuickState.Failed ? QuickPlay.Failure : QuickPlay.Status;
+                    if (_status.text != text && (QuickPlay.Busy || st == QuickState.Failed)) { _status.text = text; _status.color = st == QuickState.Failed ? new Color(0.62f, 0.1f, 0.12f) : Ink; }
+                }
+                if (st != _lastQuickState)
+                {
+                    var was = _lastQuickState; _lastQuickState = st;
+                    if (_page == "quickinstall" && was == QuickState.Installing && st == QuickState.Idle && QuickPlay.IsInstalled) { SetStatus("Quick Play is ready!", false); Go("quick", true, keepStatus: true); return; }
+                    if (st == QuickState.Failed) { Refresh(); return; }
+                }
+                if (_page == "quickhost" && st == QuickState.Running && !_quickConnecting)
+                {
+                    // The host connects straight to its own server (no need to go out through the tunnel and back).
+                    _quickConnecting = true;
+                    Online.Client.ConnectWebSocket(QuickPlay.LocalUrl, _name.Trim(), QuickPlay.CleanPin(_quickPin));
+                }
+            }
+        }
+
         private static void PageServer()
         {
-            Title("Online");
+            Title("Dedicated server");
             _status = Label(_statusText, 40, error: _statusError);
             TextField("Server", _server, false, 80, v => _server = v);
             TextField("PIN", _pin, true, 64, v => _pin = v);
             TextField("Name", _name, false, 20, v => _name = v);
             Button(Online.Client.Connecting ? "Connecting..." : "Connect", DoConnect, interactable: !Online.Client.Connecting);
             LinkButton("No server address? Click here to set one up", OpenSetupGuide);
-            Button("Back", () => Go("mode", true));
+            Button("Back", () => Go("online", true));
         }
 
         private static void PageLobbies()
@@ -490,8 +627,27 @@ namespace BFOnline.Menu
         private static void PageRoom()
         {
             var c = Online.Client;
-            Title((string.IsNullOrEmpty(c.LobbyName) ? "Lobby" : c.LobbyName));
-            _status = Label(_statusText.Length > 0 ? _statusText : "Code " + c.RoomCode + (c.RoomPublic ? "  -  public" : "  -  private"), 38, error: _statusError);
+            bool quick = c.IsWebSocket;
+            if (quick)
+            {
+                Title("Quick Play");
+                _status = Label(c.IsHost && !string.IsNullOrEmpty(QuickPlay.ShareCode) ? "Game code:  " + QuickPlay.ShareCode : "Waiting for the host to start", 36, error: false);
+                if (c.IsHost && !string.IsNullOrEmpty(QuickPlay.ShareCode))
+                {
+                    string code = QuickPlay.ShareCode;
+                    LinkButton("Copy the code", () =>
+                    {
+                        GUIUtility.systemCopyBuffer = code;
+                        if (_status != null) _status.text = "Copied! Send it to your friends";
+                        _quickRevertAt = Time.unscaledTime + 2.5f;
+                    });
+                }
+            }
+            else
+            {
+                Title((string.IsNullOrEmpty(c.LobbyName) ? "Lobby" : c.LobbyName));
+                _status = Label(_statusText.Length > 0 ? _statusText : "Code " + c.RoomCode + (c.RoomPublic ? "  -  public" : "  -  private"), 38, error: _statusError);
+            }
             BuildRoster();
             if (!Online.InMatch)
             {
@@ -523,7 +679,12 @@ namespace BFOnline.Menu
                     Label("Map: " + Online.MapName(Online.MapChoice) + "   -   waiting for the host", 38);
                 }
             }
-            Button("Leave lobby", () => { if (Online.InMatch) Online.LocalQuitToMenu(); c.LeaveRoom(); Go("lobbies", true); });
+            Button(quick ? "Leave game" : "Leave lobby", () =>
+            {
+                if (Online.InMatch) Online.LocalQuitToMenu();
+                if (quick) { c.Disconnect(); QuickPlay.Stop(); _quickConnecting = false; SetStatus("", false); Go("quick", true); }
+                else { c.LeaveRoom(); Go("lobbies", true); }
+            });
         }
 
         // ---------------------------------------------------------------- map picker

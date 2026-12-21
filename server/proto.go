@@ -24,9 +24,10 @@ const (
 	cJoinRoom   = 3 // str code
 	cLeaveRoom  = 4 //
 	cRelay      = 5 // u8 target (0xFF = everyone else) | payload
-	cPing       = 6 //
+	cPing       = 6 // (optional payload, echoed back in sPong so a client can measure round-trip time)
 	cSetStatus  = 7 // u8 flags (bit0 = match in progress). Host only.
 	cListRooms  = 8 // -> sRoomList (public rooms only)
+	cData       = 9 // payload. WebSocket clients' stand-in for a UDP packet: fanned out to the room like UDP data
 
 	// Server -> client (TCP)
 	sWelcome   = 101 // u32 clientId | u64 udpToken
@@ -36,6 +37,7 @@ const (
 	sError     = 104 // str message
 	sRoomLeft  = 105 // str reason
 	sPong      = 106 //
+	sData      = 109 // u8 fromSlot | payload   (WebSocket clients' stand-in for UDP data)
 	sChallenge = 108 // u8 version | u8 pinRequired | 16 byte nonce   (sent first, unprompted, right after connect)
 	sRoomList  = 107 // u8 count | count x (str code | str lobbyName | u8 players | u8 max | u8 flags)
 

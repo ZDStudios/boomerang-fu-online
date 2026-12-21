@@ -5,10 +5,12 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"io"
 	"log"
 	"net"
+	"net/http"
 	"net/netip"
 	"strconv"
 	"strings"
@@ -20,6 +22,7 @@ import (
 
 type Config struct {
 	PIN            string // shared server PIN; empty = open server
+	AutoRoom       bool   // quick mode: everyone who connects is put into the one shared room
 	MaxFails       int    // wrong PINs from one IP before it is banned
 	BanFor         time.Duration
 	FailDelay      time.Duration
@@ -62,7 +65,7 @@ type Client struct {
 	token uint64
 	name  string
 	ip    string
-	conn  net.Conn
+	tr    transport
 
 	out       chan []byte
 	done      chan struct{}
@@ -76,9 +79,11 @@ type Client struct {
 	// touched only by the single UDP read goroutine
 	udpTokens float64
 	udpLast   time.Time
-	// touched only by this client's TCP reader goroutine
+	// touched only by this client's reader goroutine
 	relayTokens float64
 	relayLast   time.Time
+	dataTokens  float64
+	dataLast    time.Time
 	lastList    time.Time
 }
 
@@ -171,8 +176,50 @@ func (s *Server) Serve() {
 
 func (s *Server) Close() {
 	close(s.quit)
-	s.tcp.Close()
-	s.udp.Close()
+	if s.tcp != nil {
+		s.tcp.Close()
+	}
+	if s.udp != nil {
+		s.udp.Close()
+	}
+}
+
+// ServeWebOnly runs the housekeeping for a server that has no raw TCP/UDP listeners (quick mode).
+func (s *Server) ServeWebOnly() { s.reaper() }
+
+// HTTPHandler serves /ws (the relay over a WebSocket), /healthz and /stats.
+func (s *Server) HTTPHandler() http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
+	mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
+		clients, rooms := s.Snapshot()
+		w.Header().Set("Content-Type", "application/json")
+		json.NewEncoder(w).Encode(map[string]any{
+			"clients": clients, "rooms": rooms, "udpIn": s.Stats.UDPIn.Load(), "udpOut": s.Stats.UDPOut.Load(),
+			"udpDropped": s.Stats.UDPDropped.Load(), "tcpRelays": s.Stats.TCPRelays.Load(),
+			"roomsCreated": s.Stats.RoomsCreated.Load(), "protocol": ProtoVersion,
+		})
+	})
+	mux.HandleFunc("/ws", func(w http.ResponseWriter, r *http.Request) {
+		ws, err := wsUpgrade(w, r)
+		if err != nil {
+			return
+		}
+		// Behind a tunnel/proxy every connection comes from loopback; use the address it reports, if any.
+		ip := r.RemoteAddr
+		if host, _, err := net.SplitHostPort(ip); err == nil {
+			ip = host
+		}
+		if pip := net.ParseIP(ip); pip != nil && pip.IsLoopback() {
+			if fwd := r.Header.Get("Cf-Connecting-Ip"); fwd != "" {
+				ip = fwd
+			} else if fwd := r.Header.Get("X-Forwarded-For"); fwd != "" {
+				ip = strings.TrimSpace(strings.Split(fwd, ",")[0])
+			}
+		}
+		s.serveSession(&wsTransport{w: ws}, ip)
+	})
+	return mux
 }
 
 // ---------------------------------------------------------------- TCP
@@ -181,17 +228,21 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 	_ = raw.SetNoDelay(true)
 	_ = raw.SetKeepAlive(true)
 	ip := raw.RemoteAddr().(*net.TCPAddr).IP.String()
+	s.serveSession(&tcpTransport{c: raw}, ip)
+}
 
+// serveSession runs one client from handshake to disconnect, whatever the transport.
+func (s *Server) serveSession(tr transport, ip string) {
 	s.mu.Lock()
 	if len(s.byToken) >= s.cfg.MaxClients || s.perIP[ip] >= s.cfg.MaxPerIP {
 		s.mu.Unlock()
-		raw.Close()
+		tr.close()
 		return
 	}
 	s.perIP[ip]++
 	s.mu.Unlock()
 
-	c := &Client{ip: ip, conn: raw, out: make(chan []byte, 256), done: make(chan struct{}), relayLast: time.Now(), relayTokens: s.cfg.RelayPerSec}
+	c := &Client{ip: ip, tr: tr, out: make(chan []byte, 256), done: make(chan struct{}), relayLast: time.Now(), relayTokens: s.cfg.RelayPerSec}
 	c.slot.Store(-1)
 	defer s.dropClient(c)
 
@@ -212,13 +263,13 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 		ch.u8(0)
 	}
 	ch.b = append(ch.b, nonce...)
-	if _, err := raw.Write(frame(sChallenge, ch.b)); err != nil {
+	if err := tr.writeFrame(frame(sChallenge, ch.b)); err != nil {
 		return
 	}
 
 	// Handshake must arrive quickly.
-	_ = raw.SetReadDeadline(time.Now().Add(s.cfg.HandshakeTimer))
-	typ, body, err := readFrame(raw)
+	_ = tr.setReadDeadline(time.Now().Add(s.cfg.HandshakeTimer))
+	typ, body, err := tr.readFrame()
 	if err != nil || typ != cHello {
 		return
 	}
@@ -232,7 +283,7 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 	}
 	name := sanitizeName(rawName)
 	if r.bad || ver != ProtoVersion {
-		raw.Write(frame(sError, errPayload("protocol version mismatch: server speaks v"+strconv.Itoa(ProtoVersion)+", update the mod")))
+		tr.writeFrame(frame(sError, errPayload("protocol version mismatch: server speaks v"+strconv.Itoa(ProtoVersion)+", update the mod")))
 		return
 	}
 	if s.cfg.PIN != "" && !verifyPIN(s.cfg.PIN, nonce, rawName, mac) {
@@ -242,7 +293,7 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 		if banned {
 			msg = "too many wrong PINs, this address is blocked for a while"
 		}
-		raw.Write(frame(sError, errPayload(msg)))
+		tr.writeFrame(frame(sError, errPayload(msg)))
 		log.Printf("auth failed from %s (banned=%v)", ip, banned)
 		return
 	}
@@ -265,8 +316,8 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 		for {
 			select {
 			case b := <-c.out:
-				if _, err := raw.Write(b); err != nil {
-					raw.Close()
+				if err := tr.writeFrame(b); err != nil {
+					tr.close()
 					return
 				}
 			case <-c.done:
@@ -280,9 +331,13 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 	w.u64(c.token)
 	s.send(c, frame(sWelcome, w.b))
 
+	if s.cfg.AutoRoom {
+		s.autoJoin(c)
+	}
+
 	for {
-		_ = raw.SetReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
-		typ, body, err = readFrame(raw)
+		_ = tr.setReadDeadline(time.Now().Add(s.cfg.IdleTimeout))
+		typ, body, err = tr.readFrame()
 		if err != nil {
 			return
 		}
@@ -293,11 +348,55 @@ func (s *Server) handleTCP(raw *net.TCPConn) {
 	}
 }
 
+const quickRoomCode = "PLAY"
+
+// autoJoin (quick mode) puts the client into the single shared room, creating it for the first arrival.
+func (s *Server) autoJoin(c *Client) {
+	s.mu.Lock()
+	room := s.rooms[quickRoomCode]
+	if room == nil {
+		room = &Room{code: quickRoomCode, max: maxSlots, name: "Quick Play"}
+		s.rooms[quickRoomCode] = room
+		s.Stats.RoomsCreated.Add(1)
+	}
+	s.mu.Unlock()
+	switch s.joinRoom(c, room) {
+	case joinFull:
+		s.sendErr(c, "the game is full")
+	case joinInMatch:
+		s.sendErr(c, "that game has already started")
+	}
+}
+
 func (s *Server) handleFrame(c *Client, typ byte, body []byte) {
 	r := rbuf{b: body}
 	switch typ {
 	case cPing:
-		s.send(c, frame(sPong, nil))
+		s.send(c, frame(sPong, r.rest()))
+
+	case cData:
+		payload := r.rest()
+		if len(payload) == 0 || len(payload) > maxUDPPacket {
+			return
+		}
+		now := time.Now()
+		if c.dataLast.IsZero() {
+			c.dataLast = now
+			c.dataTokens = s.cfg.UDPRateBurst
+		}
+		c.dataTokens += now.Sub(c.dataLast).Seconds() * s.cfg.UDPRatePerSec
+		if c.dataTokens > s.cfg.UDPRateBurst {
+			c.dataTokens = s.cfg.UDPRateBurst
+		}
+		c.dataLast = now
+		if c.dataTokens < 1 {
+			s.Stats.UDPDropped.Add(1)
+			return
+		}
+		c.dataTokens--
+		if room := c.room.Load(); room != nil {
+			s.fanout(room, c, int(c.slot.Load()), payload)
+		}
 
 	case cCreateRoom:
 		max := int(r.u8())
@@ -562,6 +661,33 @@ func (s *Server) broadcastState(room *Room) {
 	}
 }
 
+// fanout delivers realtime data from one member to every other member: as a UDP packet for those with a bound
+// UDP path, or as a data frame over the WebSocket for those without one.
+func (s *Server) fanout(room *Room, from *Client, slot int, payload []byte) {
+	var wsFrame []byte
+	for _, m := range *room.members.Load() {
+		if m == from {
+			continue
+		}
+		if dst := m.udpAddr.Load(); dst != nil && s.udp != nil {
+			pkt := make([]byte, 0, 2+len(payload))
+			pkt = append(pkt, uData, byte(slot))
+			pkt = append(pkt, payload...)
+			s.udp.WriteToUDPAddrPort(pkt, *dst)
+			s.Stats.UDPOut.Add(1)
+		} else if m.tr != nil && m.tr.isWS() {
+			if wsFrame == nil {
+				var w wbuf
+				w.u8(byte(slot))
+				w.b = append(w.b, payload...)
+				wsFrame = frame(sData, w.b)
+			}
+			s.send(m, wsFrame)
+			s.Stats.UDPOut.Add(1)
+		}
+	}
+}
+
 func (s *Server) sendRoomList(c *Client) {
 	s.mu.RLock()
 	rooms := make([]*Room, 0, len(s.rooms))
@@ -615,7 +741,7 @@ func (s *Server) send(c *Client, b []byte) {
 	default:
 		// Peer isn't draining its socket. Cut it loose rather than block everyone.
 		log.Printf("client %d (%s) send queue full, dropping", c.id, c.name)
-		c.conn.Close()
+		c.tr.close()
 	}
 }
 
@@ -635,7 +761,7 @@ func (s *Server) dropClient(c *Client) {
 			delete(s.perIP, c.ip)
 		}
 		s.mu.Unlock()
-		c.conn.Close()
+		c.tr.close()
 		close(c.done)
 	})
 }
@@ -781,20 +907,7 @@ func (s *Server) udpLoop() {
 			if room == nil {
 				continue
 			}
-			slot := c.slot.Load()
-			out[0] = uData
-			out[1] = byte(slot)
-			copy(out[2:], buf[9:n])
-			pkt := out[:2+(n-9)]
-			for _, m := range *room.members.Load() {
-				if m == c {
-					continue
-				}
-				if dst := m.udpAddr.Load(); dst != nil {
-					s.udp.WriteToUDPAddrPort(pkt, *dst)
-					s.Stats.UDPOut.Add(1)
-				}
-			}
+			s.fanout(room, c, int(c.slot.Load()), buf[9:n])
 		}
 	}
 }

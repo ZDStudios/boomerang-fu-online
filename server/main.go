@@ -1,11 +1,11 @@
 package main
 
 import (
-	"encoding/json"
 	"log"
 	"net/http"
 	"os"
 	"strconv"
+	"time"
 )
 
 func envInt(key string, def int) int {
@@ -35,7 +35,10 @@ func main() {
 	cfg.MaxClients = envInt("MAX_CLIENTS", cfg.MaxClients)
 	cfg.MaxPerIP = envInt("MAX_PER_IP", cfg.MaxPerIP)
 
+	quick := os.Getenv("QUICK") == "1"
 	switch {
+	case quick:
+		// the shared PIN is part of the code the host hands out; its length is the host's choice
 	case cfg.PIN == "":
 		log.Printf("WARNING: SERVER_PIN is not set, anyone who can reach this port can use the relay")
 	case len(cfg.PIN) < 6:
@@ -44,37 +47,41 @@ func main() {
 		log.Printf("server PIN required (%d chars)", len(cfg.PIN))
 	}
 
-	s := NewServer(cfg)
-	if err := s.Listen(); err != nil {
-		log.Fatalf("listen: %v", err)
+	if quick {
+		// Quick Play: no raw TCP/UDP at all. Everyone arrives over a WebSocket (through a tunnel) and is
+		// placed in one shared room. The tunnel reports each visitor's real address, so the per-address
+		// limits and the wrong-PIN lockout still work; the lockout is just shorter.
+		cfg.AutoRoom = true
+		cfg.MaxPerIP = 64
+		cfg.MaxFails = 8
+		cfg.BanFor = 2 * time.Minute
+		log.Printf("quick mode: PIN required=%v", cfg.PIN != "")
 	}
-	log.Printf("bf-relay listening on TCP+UDP :%d", s.Port())
 
-	// HTTP health endpoint for Coolify / load balancers. Not used by the game.
+	s := NewServer(cfg)
+	if !quick {
+		if err := s.Listen(); err != nil {
+			log.Fatalf("listen: %v", err)
+		}
+		log.Printf("bf-relay listening on TCP+UDP :%d", s.Port())
+	}
+
 	httpPort := envInt("HTTP_PORT", 8080)
-	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, _ *http.Request) { w.Write([]byte("ok")) })
-	mux.HandleFunc("/stats", func(w http.ResponseWriter, _ *http.Request) {
-		clients, rooms := s.Snapshot()
-		w.Header().Set("Content-Type", "application/json")
-		json.NewEncoder(w).Encode(map[string]any{
-			"clients":      clients,
-			"rooms":        rooms,
-			"udpIn":        s.Stats.UDPIn.Load(),
-			"udpOut":       s.Stats.UDPOut.Load(),
-			"udpDropped":   s.Stats.UDPDropped.Load(),
-			"tcpRelays":    s.Stats.TCPRelays.Load(),
-			"roomsCreated": s.Stats.RoomsCreated.Load(),
-			"protocol":     ProtoVersion,
-		})
-	})
 	if httpPort > 0 {
+		addr := ":" + strconv.Itoa(httpPort)
+		if quick {
+			addr = "127.0.0.1:" + strconv.Itoa(httpPort) // only the local tunnel client may reach it
+		}
 		go func() {
-			log.Printf("health endpoint on :%d/healthz", httpPort)
-			if err := http.ListenAndServe(":"+strconv.Itoa(httpPort), mux); err != nil {
-				log.Printf("http: %v", err)
+			log.Printf("http/websocket endpoint on %s (/ws, /healthz)", addr)
+			if err := http.ListenAndServe(addr, s.HTTPHandler()); err != nil {
+				log.Fatalf("http: %v", err)
 			}
 		}()
+	}
+	if quick {
+		s.ServeWebOnly()
+		return
 	}
 	s.Serve()
 }

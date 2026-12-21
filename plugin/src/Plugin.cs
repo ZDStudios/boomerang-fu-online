@@ -10,7 +10,7 @@ using UnityEngine;
 
 namespace BFOnline
 {
-    [BepInPlugin(Guid, "Boomerang Fu Online", "0.3.0")]
+    [BepInPlugin(Guid, "Boomerang Fu Online", "0.4.0")]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.bfonline.relay";
@@ -92,6 +92,6 @@ namespace BFOnline
             GUI.Label(new Rect(Screen.width - 220, Screen.height - 36, 210, 30), Online.Client.UdpReady ? Mathf.RoundToInt(Online.Client.RttMs) + " ms" : "...", style);
         }
 
-        private void OnApplicationQuit() { Online.Client.Disconnect(); }
+        private void OnApplicationQuit() { Online.Client.Disconnect(); BFOnline.Quick.QuickPlay.Stop(); }
     }
 }

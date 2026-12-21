@@ -33,6 +33,11 @@ namespace Harness
 
         static int Main(string[] args)
         {
+            // Quick mode: `ClientHarness quick <path-to-bfrelay.exe> [wss-url]` tests the WebSocket path (Quick Play).
+            // With a URL it tests an already-running relay/tunnel instead of spawning one.
+            if (args[0] == "join") return RunJoin(args[1], args[2], args[3], int.Parse(args[4]));
+            if (args[0] == "quick") return RunQuick(args[1], args.Length > 2 ? args[2] : null);
+
             // Bot mode: `ClientHarness bot host:port ROOMCODE [seconds]` joins a room as a fake player that runs in
             // circles and dashes/attacks, using the plugin's real input packet format. For testing without a 2nd PC.
             if (args[0] == "bot") return RunBot(args[1], args[2], args.Length > 3 ? int.Parse(args[3]) : 60);
@@ -57,6 +62,75 @@ namespace Harness
 
             try { Run(port.ToString(), "127.0.0.1"); }
             finally { try { server.Kill(); } catch { } }
+            Console.WriteLine(failures == 0 ? "\nALL CHECKS PASSED" : "\n" + failures + " CHECK(S) FAILED");
+            return failures == 0 ? 0 : 1;
+        }
+
+        // `ClientHarness join <ws-url> <pin> <name> <seconds>`: join a live Quick Play game as a guest and stay a while.
+        static int RunJoin(string url, string pin, string name, int seconds)
+        {
+            var c = new RelayClient(); string err = null; c.Error += m => err = m;
+            c.ConnectWebSocket(url, name, pin);
+            bool ok = WaitFor(() => c.Connected && c.InRoom || err != null, new[] { c }, 10000) && err == null;
+            Console.WriteLine(ok ? "joined room " + c.RoomCode + " as slot " + c.Slot + ", roster: " + string.Join(", ", c.Roster.ConvertAll(r => r.Name)) : "join failed: " + err);
+            var sw = Stopwatch.StartNew();
+            while (ok && sw.Elapsed.TotalSeconds < seconds) { c.Pump(); Thread.Sleep(50); }
+            c.Disconnect();
+            return ok ? 0 : 1;
+        }
+
+        static int RunQuick(string exe, string url)
+        {
+            Process server = null;
+            string pin = Environment.GetEnvironmentVariable("BF_PIN") ?? "pin-4242";
+            if (url == null)
+            {
+                int port = 18081;
+                var psi = new ProcessStartInfo(exe) { UseShellExecute = false, CreateNoWindow = true };
+                psi.Environment["QUICK"] = "1"; psi.Environment["HTTP_PORT"] = port.ToString(); psi.Environment["SERVER_PIN"] = pin;
+                server = Process.Start(psi);
+                url = "ws://127.0.0.1:" + port + "/ws";
+                Thread.Sleep(700);
+            }
+            try
+            {
+                Console.WriteLine("Quick Play over WebSocket (" + url + ")");
+                var bad = new RelayClient(); string badErr = null; bad.Error += m => badErr = m;
+                bad.ConnectWebSocket(url, "Mallory", "wrong");
+                Check(WaitFor(() => badErr != null, new[] { bad }, 5000) && badErr == "wrong server PIN", "wrong PIN rejected over WebSocket: '" + badErr + "'");
+
+                var a = new RelayClient(); var b = new RelayClient(); var all = new[] { a, b };
+                a.ConnectWebSocket(url, "Host", pin);
+                Check(WaitFor(() => a.Connected && a.InRoom, all, 8000), "host connects and is placed in the shared room automatically");
+                Check(a.IsHost && a.Slot == 0 && a.IsWebSocket, "host is slot 0 over a websocket (room " + a.RoomCode + ")");
+                b.ConnectWebSocket(url, "Friend", pin);
+                Check(WaitFor(() => b.InRoom && a.Roster.Count == 2, all, 8000), "friend joins the same room with no code or create/join step");
+                Check(b.Slot == 1 && b.RoomCode == a.RoomCode && b.Roster.Count == 2, "same room, two names in the roster");
+
+                int from = -1; byte[] got = null;
+                b.Reliable += (sl, d) => { from = sl; got = d; };
+                a.SendReliable(new ByteWriter().U8(1).Str("start"));
+                Check(WaitFor(() => got != null, all, 3000) && from == 0, "reliable message arrives");
+
+                int uFrom = -1; int uCnt = 0; float uVal = 0;
+                b.Unreliable += (sl, buf, off, cnt) => { uFrom = sl; uCnt = cnt; uVal = new ByteReader(buf, off + 1, 4).F32(); };
+                a.SendUnreliable(new ByteWriter().U8(17).F32(6.5f));
+                Check(WaitFor(() => uCnt > 0, all, 3000) && uFrom == 0 && uVal == 6.5f, "realtime data arrives through the same websocket");
+
+                int received = 0; b.Unreliable += (sl, buf, off, cnt) => received++;
+                for (int i = 0; i < 300; i++) { a.SendUnreliable(new ByteWriter(16).U8(17).U32((uint)i)); if (i % 25 == 0) { b.Pump(); Thread.Sleep(5); } }
+                WaitFor(() => false, all, 400);
+                Console.WriteLine("  info  streamed 300 packets, received " + received);
+                Check(received > 250, "high-rate streaming arrives over the websocket");
+
+                WaitFor(() => a.RttMs > 0 || true, all, 1300);
+                Console.WriteLine("  info  rtt a=" + a.RttMs + " ms");
+
+                a.Disconnect();
+                Check(WaitFor(() => b.IsHost && b.Roster.Count == 1, all, 4000), "host leaves, friend becomes host");
+                b.Disconnect();
+            }
+            finally { try { server?.Kill(); } catch { } }
             Console.WriteLine(failures == 0 ? "\nALL CHECKS PASSED" : "\n" + failures + " CHECK(S) FAILED");
             return failures == 0 ? 0 : 1;
         }

@@ -9,9 +9,9 @@ namespace BFOnline.Net
         public const byte Version = 3;
 
         // client -> server (TCP)
-        public const byte cHello = 1, cCreateRoom = 2, cJoinRoom = 3, cLeaveRoom = 4, cRelay = 5, cPing = 6, cSetStatus = 7, cListRooms = 8;
+        public const byte cHello = 1, cCreateRoom = 2, cJoinRoom = 3, cLeaveRoom = 4, cRelay = 5, cPing = 6, cSetStatus = 7, cListRooms = 8, cData = 9;
         // server -> client (TCP)
-        public const byte sWelcome = 101, sRoomState = 102, sRelayFrom = 103, sError = 104, sRoomLeft = 105, sPong = 106, sRoomList = 107, sChallenge = 108;
+        public const byte sWelcome = 101, sRoomState = 102, sRelayFrom = 103, sError = 104, sRoomLeft = 105, sPong = 106, sRoomList = 107, sChallenge = 108, sData = 109;
         // UDP kinds
         public const byte uBind = 1, uData = 2, uPing = 3;
 
