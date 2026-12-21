@@ -1,4 +1,4 @@
-# boomerang Fu Online
+# Boomerang Fu Online
 
 ![A match in progress: a watermelon in a Viking helmet, a burger and a salt-and-pepper bot on Mini Island](docs/images/07-match.jpg)
 
