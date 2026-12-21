@@ -1,7 +1,31 @@
 # Boomerang Fu Online
 
-Online multiplayer for Boomerang Fu: a mod that adds **Start > Online Multiplayer** to the game's own menus,
-plus a tiny relay server you host yourself. Lobbies (public or private), bots, the game's own character screen (hats, alt characters, DLC), a map picker with previews, server PIN.
+![A match in progress: a watermelon in a Viking helmet, a burger and a salt-and-pepper bot on Mini Island](docs/images/07-match.jpg)
+
+**Play Boomerang Fu with friends over the internet.** This mod adds **Start > Online Multiplayer** to the game's own menus
+(same buttons, same bounce, same controller and keyboard navigation), plus a tiny relay server you host yourself.
+
+* **Lobbies**: public ones everyone on your server can browse, or private ones with a join code
+* **The game's own character screen**: hats and costumes, alt characters, all your DLC characters
+* **Map picker** with preview images, or Random so every round is a different map
+* **Bots** in online lobbies, running the game's real AI
+* **Server PIN** so only your friends can use your server
+* **One-click installer** that finds your game by itself
+
+## What it looks like
+
+It looks like it belongs in the game, because the screens are built from the game's own menu pieces.
+
+| | |
+|---|---|
+| ![Choose a mode: Local Multiplayer or Online Multiplayer](docs/images/01-choose-mode.jpg) | ![Server screen: address, PIN, name, Connect, and a link to set up your own server](docs/images/02-server.jpg) |
+| **1. Start asks "Local or Online?"** Local Multiplayer is the normal game, untouched. | **2. Connect to a server.** Enter its address and the PIN once; the mod remembers them. No server? The link under Connect opens a setup guide. |
+| ![Lobbies: your character, Browse public lobbies, Create lobby, Join with code](docs/images/03-lobbies.jpg) | ![The game's own character screen with a watermelon wearing a Viking helmet](docs/images/04-character-screen.jpg) |
+| **3. Pick a lobby.** Browse public lobbies, create one, or join with a 4-letter code. | **4. Pick your character on the game's own screen.** Hats and costumes (K), alt characters (L) and every DLC character you own. |
+| ![Map picker with a preview image of Mini Island](docs/images/05-map-picker.jpg) | ![The lobby: roster with characters and hats, map, bots, Start match](docs/images/06-lobby.jpg) |
+| **5. The host picks the map**, with a preview of each one, or leaves it on Random. | **6. The lobby.** Everyone sees each other's character and hat, the map, and the bots. The host adds bots and starts the match. |
+
+Then it's the normal game, with your friends (and any bots), on the map you picked.
 
 ## Play (players)
 
