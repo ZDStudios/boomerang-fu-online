@@ -12,7 +12,8 @@ INSTALL (30 seconds)
 PLAY
   Start the game > Start > Online Multiplayer
   Enter the server address and the server PIN (ask whoever runs your server), then Connect.
-  Create a lobby (public or private) or join one. Add bots if you like. The host presses Start match.
+  Press your character button to pick your character and costume on the normal character screen.
+  Create a lobby (public or private) or join one. The host picks the map (or Random), adds bots, and presses Start match.
 
 IN A MATCH
   Press Esc twice to leave. (Pausing is turned off online, because it would only freeze your copy.)

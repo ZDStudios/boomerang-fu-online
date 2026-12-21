@@ -28,13 +28,21 @@ namespace BFOnline.Game
         public static string Status = "";
         public static float StatusTime;
 
-        public static readonly Dictionary<int, int> Picks = new Dictionary<int, int>();  // slot -> index into unlocked characters
+        /// <summary>What each person in the lobby looks like (character + hat), by relay slot.</summary>
+        public static readonly Dictionary<int, CharPick> Picks = new Dictionary<int, CharPick>();
         public static readonly Dictionary<int, string> Names = new Dictionary<int, string>();
-        public static int MyPick;
 
-        /// <summary>Bots in the lobby (character pick for each). Owned by the host and mirrored to everyone.</summary>
-        public static readonly List<int> Bots = new List<int>();
+        /// <summary>Bots in the lobby. Owned by the host and mirrored to everyone.</summary>
+        public static readonly List<CharPick> Bots = new List<CharPick>();
+        /// <summary>The host's map choice: an index into LevelManager.levelAssets, or -1 for a random map every round.</summary>
+        public static int MapChoice = -1;
+        /// <summary>Raised whenever anything shown in the lobby changes (bots, picks, map).</summary>
         public static event Action BotsChanged;
+
+        // Map playlists must be identical everywhere, but the game filters maps by the DLC *this* machine owns.
+        // During BuildMatchPlaylist every machine pretends to own exactly what the host owns.
+        public static bool PlaylistBuilding;
+        public static List<int> HostDlc = new List<int>();
 
         public static int LocalSlot { get { return Client.Slot; } }
         public static bool IsHost { get { return Client.IsHost; } }
@@ -78,7 +86,7 @@ namespace BFOnline.Game
             Client.Reliable += OnReliable;
             Client.Unreliable += OnUnreliable;
             Client.Error += m => Say("Server: " + m);
-            Client.Disconnected += why => { Say("Disconnected: " + why); Names.Clear(); Picks.Clear(); };
+            Client.Disconnected += why => { Say("Disconnected: " + why); Names.Clear(); Picks.Clear(); MapChoice = -1; };
             Client.RoomLeft += why => { Say(why == "left" ? "You left the lobby" : "Lobby closed: " + why); Picks.Clear(); };
             Client.RoomChanged += OnRoomChanged;
             Client.Connected_ += () => Say("Connected to server");
@@ -99,6 +107,7 @@ namespace BFOnline.Game
             if (!Client.InRoom) return;
 
             float now = Time.unscaledTime;
+            TickRematch();
 
             if (InMatch)
             {
@@ -136,54 +145,86 @@ namespace BFOnline.Game
             if (InMatch) { Say("A match is already running"); return; }
             if (!CanStartHere(out var why)) { Say(why); return; }
 
+            var gm = Singleton<GameManager>.Instance;
             var sm = Singleton<SettingsManager>.Instance;
+            var lm = Singleton<LevelManager>.Instance;
+            bool team = sm.teamMatch;
+
+            // Roster: people first, then bots in the lowest free slots. Two players can't be the same character.
+            var players = new List<RosterSpec>();
+            var taken = new HashSet<int>();
+            foreach (var e in Client.Roster.OrderBy(x => x.Slot))
+            {
+                var got = Resolve(PickFor(e.Slot), taken);
+                players.Add(new RosterSpec { Slot = e.Slot, Type = got.Type, Hat = got.Hat, Team = team ? 1 + (e.Slot % 2) : 0, Name = e.Name });
+            }
+            var usedSlots = new HashSet<int>(players.Select(p => p.Slot));
+            int nextFree = 0;
+            for (int i = 0; i < Bots.Count; i++)
+            {
+                while (usedSlots.Contains(nextFree)) nextFree++;
+                var got = Resolve(Bots[i], taken);
+                usedSlots.Add(nextFree);
+                players.Add(new RosterSpec { Slot = nextFree, Type = got.Type, Hat = got.Hat, Team = team ? 1 + (nextFree % 2) : 0, IsBot = true, Name = "Bot " + (i + 1) });
+            }
+            if (players.Count < 2) { Say("Need at least 2 players in the lobby"); return; }
+            if (players.Count > 8) { Say("Too many players (max 8)"); return; }
+
+            // Map: a specific one (if it suits this many players) or a random one every round.
+            int map = MapChoice;
+            if (map >= 0)
+            {
+                var asset = lm.GetLevelAssetByIndex(map);
+                if (asset == null || asset.minPlayers > players.Count || asset.maxPlayers < players.Count)
+                {
+                    Say("That map doesn't suit " + players.Count + " players, so maps will be random");
+                    map = -1;
+                }
+            }
+
             var settings = JsonUtility.FromJson<MatchSettings>(JsonUtility.ToJson(sm.MatchSettings));
             settings.includeTutorial = false;
             if (!Plugin.AllowPowerups.Value) settings.availablePowerups = PowerupType.None;
+            if (map >= 0)
+            {
+                settings.mapsPresetDeathmatch = MapsPreset.Custom;
+                settings.disabledDeathmatchLevels = Enumerable.Range(0, lm.levelAssets.Count).Where(i => i != map).ToList();
+            }
+            else
+            {
+                settings.mapsPresetDeathmatch = MapsPreset.AllMaps;
+                settings.disabledDeathmatchLevels = new List<int>();
+            }
 
             var m = new MatchStartMsg
             {
                 Seed = (uint)UnityEngine.Random.Range(1, int.MaxValue),
                 MatchType = (int)SettingsManager.MatchType.DeathMatch,
-                TeamMatch = sm.teamMatch,
+                TeamMatch = team,
                 ScoreGoal = Mathf.Clamp(Plugin.ScoreGoal.Value, 1, 50),
                 SettingsJson = JsonUtility.ToJson(settings),
+                MapIndex = map,
+                Players = players,
             };
-
-            var cells = UnlockedCells();
-            var taken = new HashSet<int>();
-            foreach (var e in Client.Roster)
-            {
-                int pick = Picks.ContainsKey(e.Slot) ? Picks[e.Slot] : e.Slot;
-                pick = ((pick % cells.Count) + cells.Count) % cells.Count;
-                for (int guard = 0; guard < cells.Count && taken.Contains(pick); guard++) pick = (pick + 1) % cells.Count;
-                taken.Add(pick);
-                m.Players.Add(new RosterSpec
-                {
-                    Slot = e.Slot,
-                    Cell = cells[pick],
-                    Team = m.TeamMatch ? 1 + (e.Slot % 2) : 0,
-                    Name = e.Name,
-                });
-            }
-
-            // Bots take the lowest uiPlayer indices that no human is using.
-            var usedSlots = new HashSet<int>(m.Players.Select(p => p.Slot));
-            int nextFree = 0;
-            for (int i = 0; i < Bots.Count; i++)
-            {
-                while (usedSlots.Contains(nextFree)) nextFree++;
-                int pick = ((Bots[i] % cells.Count) + cells.Count) % cells.Count;
-                for (int guard = 0; guard < cells.Count && taken.Contains(pick); guard++) pick = (pick + 1) % cells.Count;
-                taken.Add(pick); usedSlots.Add(nextFree);
-                m.Players.Add(new RosterSpec { Slot = nextFree, Cell = cells[pick], Team = m.TeamMatch ? 1 + (nextFree % 2) : 0, IsBot = true, Name = "Bot " + (i + 1) });
-            }
-            if (m.Players.Count < 2) { Say("Need at least 2 players in the lobby"); return; }
-            if (m.Players.Count > 8) { Say("Too many players (max 8)"); return; }
+            foreach (DownloadableContentID id in Enum.GetValues(typeof(DownloadableContentID)))
+                if (id != DownloadableContentID.None && gm.IsDLCUnlocked(id)) m.HostDlc.Add((int)id);
 
             Client.SendReliable(m.Write());
             Client.SetInMatch(true);
             BeginMatch(m);   // the relay does not echo to the sender
+        }
+
+        /// <summary>Keep the wanted character if free, otherwise give the next free character the host has unlocked.</summary>
+        private static CharPick Resolve(CharPick want, HashSet<int> taken)
+        {
+            if (!taken.Contains(want.Type)) { taken.Add(want.Type); return want; }
+            var gm = Singleton<GameManager>.Instance;
+            foreach (var ch in gm.characters)
+            {
+                int t = (int)ch.characterType;
+                if (!taken.Contains(t) && gm.IsCharacterUnlocked(ch.characterType)) { taken.Add(t); return new CharPick(t, 0); }
+            }
+            return want;
         }
 
         public static bool CanStartHere(out string why)
@@ -196,59 +237,142 @@ namespace BFOnline.Game
             return true;
         }
 
-        public static List<int> UnlockedCells()
+        // ================================================================= characters
+
+        public static CharPick MyChar;
+        private static bool _meInit;
+
+        /// <summary>The character + hat you last chose on the game's own character screen (remembered between sessions).</summary>
+        public static CharPick Me
         {
-            var lobby = Singleton<UIManager>.Instance.GetMenu(UIMenuBase.MenuType.Lobby) as UIMenuLobby;
-            var list = new List<int>();
-            for (int i = 0; i < lobby.characterGridCells.Length; i++)
+            get
             {
-                var c = lobby.characterGridCells[i];
-                if (c != null && c.currentCharacter != null && Singleton<GameManager>.Instance.IsCharacterUnlocked(c.currentCharacter.characterType))
-                    list.Add(i);
+                if (!_meInit)
+                {
+                    _meInit = true;
+                    var gm = Singleton<GameManager>.Instance;
+                    int t = Plugin.LastCharacter.Value, h = Plugin.LastHat.Value;
+                    bool ok = false;
+                    try { ok = t >= 0 && gm.IsCharacterUnlocked((CharacterType)t) && gm.GetCharacterPrefab((CharacterType)t) != null; } catch (Exception) { }
+                    if (!ok) { t = (int)gm.characters[0].characterType; h = 0; }
+                    MyChar = new CharPick(t, h);
+                }
+                return MyChar;
             }
-            if (list.Count == 0) list.Add(0);
-            return list;
         }
 
-        public static string CharacterName(int unlockedIndex)
+        public static void SetMyChar(CharPick p)
+        {
+            MyChar = p; _meInit = true;
+            Plugin.LastCharacter.Value = p.Type; Plugin.LastHat.Value = p.Hat;
+            if (Client.InRoom) { Picks[LocalSlot] = p; SendMyPick(); BotsChanged?.Invoke(); }
+        }
+
+        private static void SendMyPick() { var p = Me; Client.SendReliable(new ByteWriter(6).U8(Msg.Pick).U16(p.Type).U16(p.Hat)); }
+
+        public static CharPick DefaultFor(int slot)
+        {
+            var chars = Singleton<GameManager>.Instance.characters;
+            return new CharPick((int)chars[((slot % chars.Length) + chars.Length) % chars.Length].characterType, 0);
+        }
+
+        public static CharPick PickFor(int slot) { return Picks.TryGetValue(slot, out var p) ? p : DefaultFor(slot); }
+
+        public static string Pretty(string s) { return System.Text.RegularExpressions.Regex.Replace(s ?? "", "(?<=[a-z])(?=[A-Z])", " "); }
+
+        public static Character Prefab(int type)
+        {
+            try { return Singleton<GameManager>.Instance.GetCharacterPrefab((CharacterType)type); } catch (Exception) { return null; }
+        }
+
+        public static Sprite SpriteOf(CharPick p) { var c = Prefab(p.Type); return c != null ? c.lobbySpriteIdle : null; }
+        public static string NameOf(CharPick p) { return Pretty(((CharacterType)p.Type).ToString()); }
+        public static string HatNameOf(CharPick p) { return p.Hat == 0 ? "" : Pretty(((HatType)p.Hat).ToString()); }
+
+        /// <summary>The pastel colour the game's own lobby gives this character.</summary>
+        public static Color ColorOf(CharPick p)
         {
             try
             {
                 var lobby = Singleton<UIManager>.Instance.GetMenu(UIMenuBase.MenuType.Lobby) as UIMenuLobby;
-                var cells = UnlockedCells();
-                int idx = ((unlockedIndex % cells.Count) + cells.Count) % cells.Count;
-                return lobby.characterGridCells[cells[idx]].currentCharacter.characterType.ToString();
+                foreach (var c in lobby.characterGridCells)
+                {
+                    if (c == null) continue;
+                    if ((c.currentCharacter != null && (int)c.currentCharacter.characterType == p.Type) || (c.altCharacter != null && (int)c.altCharacter.characterType == p.Type))
+                        return c.backgroundColorCharacter;
+                }
             }
-            catch (Exception) { return "?"; }
+            catch (Exception) { }
+            return new Color(0.18f, 0.541f, 0.569f);
         }
 
-        public static UICharacterGridCell CellFor(int pick)
+        private static GameObject _charHolder;
+
+        /// <summary>A Character carrying just a type and a hat; that's all CreatePlayer reads from the lobby slot.</summary>
+        private static Character MakeCharacter(int type, int hat)
+        {
+            if (_charHolder == null) { _charHolder = new GameObject("OnlineCharacters"); _charHolder.SetActive(false); UnityEngine.Object.DontDestroyOnLoad(_charHolder); }
+            var c = UnityEngine.Object.Instantiate(Prefab(type), _charHolder.transform);
+            c.equippedHat = (HatType)hat;
+            return c;
+        }
+
+        /// <summary>
+        /// The game's lobby slots must not keep the Character objects we made for a match: the next ResetAllPlayers()
+        /// (starting another match, or opening the real character screen) would call UI methods on them and crash.
+        /// </summary>
+        private struct SlotState { public UILobbyPlayer.ReadyState Ready; public bool Active; public PlayerType Type; public int Team; public Rewired.Player Rewired; }
+        private static SlotState[] _savedSlots;
+
+        /// <summary>Remember the real lobby slots before a match fiddles with them, so the game's own character screen finds them untouched afterwards.</summary>
+        private static void SaveLobbySlots(UIMenuLobby lobby)
+        {
+            _savedSlots = new SlotState[lobby.uiPlayers.Length];
+            for (int i = 0; i < _savedSlots.Length; i++)
+            {
+                var up = lobby.uiPlayers[i];
+                _savedSlots[i] = new SlotState { Ready = up.readyState, Active = up.gameObject.activeSelf, Type = up.playerType, Team = up.team, Rewired = up.rewiredPlayer };
+            }
+        }
+
+        private static void RestoreLobbySlots()
         {
             try
             {
                 var lobby = Singleton<UIManager>.Instance.GetMenu(UIMenuBase.MenuType.Lobby) as UIMenuLobby;
-                var cells = UnlockedCells();
-                int idx = ((pick % cells.Count) + cells.Count) % cells.Count;
-                return lobby.characterGridCells[cells[idx]];
+                if (lobby == null || _savedSlots == null || _savedSlots.Length != lobby.uiPlayers.Length) return;
+                for (int i = 0; i < _savedSlots.Length; i++)
+                {
+                    var up = lobby.uiPlayers[i]; var st = _savedSlots[i];
+                    up.readyState = st.Ready; up.playerType = st.Type; up.team = st.Team; up.rewiredPlayer = st.Rewired;
+                    if (up.gameObject.activeSelf != st.Active) up.gameObject.SetActive(st.Active);
+                }
+                _savedSlots = null;
             }
-            catch (Exception) { return null; }
+            catch (Exception e) { Plugin.Log.LogWarning("RestoreLobbySlots: " + e.Message); }
         }
 
-        public static Sprite CharacterSprite(int pick)
+        private static void ClearLobbyCharacters()
         {
-            var c = CellFor(pick);
-            return c != null && c.currentCharacter != null ? c.currentCharacter.lobbySpriteIdle : null;
+            try
+            {
+                var lobby = Singleton<UIManager>.Instance.GetMenu(UIMenuBase.MenuType.Lobby) as UIMenuLobby;
+                if (lobby != null && _charHolder != null)
+                    foreach (var up in lobby.uiPlayers)
+                        if (up.character != null && up.character.transform.IsChildOf(_charHolder.transform)) up.character = null;
+            }
+            catch (Exception e) { Plugin.Log.LogWarning("ClearLobbyCharacters: " + e.Message); }
+            if (_charHolder != null) foreach (Transform t in _charHolder.transform) UnityEngine.Object.Destroy(t.gameObject);
         }
 
-        // ---- bots (lobby side) ----
+        // ================================================================= bots (lobby side)
 
         public static void HostAddBot()
         {
             if (!IsHost || InMatch) return;
             int cap = Math.Min(Client.MaxPlayers, 8);
             if (Client.Roster.Count + Bots.Count >= cap) { Say("The lobby is full"); return; }
-            int n = Math.Max(1, UnlockedCount());
-            Bots.Add((Client.Roster.Count + Bots.Count * 3 + 2) % n);
+            Bots.Add(RandomBotChar());
             BroadcastBots();
         }
 
@@ -259,25 +383,75 @@ namespace BFOnline.Game
             BroadcastBots();
         }
 
+        private static CharPick RandomBotChar()
+        {
+            var gm = Singleton<GameManager>.Instance;
+            var used = new HashSet<int>(Picks.Values.Select(p => p.Type));
+            foreach (var b in Bots) used.Add(b.Type);
+            used.Add(Me.Type);
+            var pool = gm.characters.Where(c => gm.IsCharacterUnlocked(c.characterType) && !used.Contains((int)c.characterType)).ToList();
+            if (pool.Count == 0) pool = gm.characters.Where(c => gm.IsCharacterUnlocked(c.characterType)).ToList();
+            var pick = pool[UnityEngine.Random.Range(0, pool.Count)];
+            int hat = 0;
+            try { if (Singleton<SettingsManager>.Instance.GameOptions.botsWearHats) hat = (int)gm.GetRandomUnlockedHatForCharacter(pick.characterType); } catch (Exception) { }
+            return new CharPick((int)pick.characterType, hat);
+        }
+
         private static void BroadcastBots()
         {
-            var w = new ByteWriter(12).U8(Msg.Bots).U8(Bots.Count);
-            foreach (var b in Bots) w.U8(b & 0xFF);
+            var w = new ByteWriter(24).U8(Msg.Bots).U8(Bots.Count);
+            foreach (var b in Bots) w.U16(b.Type).U16(b.Hat);
             Client.SendReliable(w);
             BotsChanged?.Invoke();
         }
 
-        public static int UnlockedCount()
+        // ================================================================= map choice
+
+        /// <summary>Maps the host can pick: Death Match maps (no tutorial) from DLC the host owns.</summary>
+        public static List<int> EligibleMaps()
         {
-            try { return UnlockedCells().Count; } catch (Exception) { return 1; }
+            var res = new List<int>();
+            try
+            {
+                var lm = Singleton<LevelManager>.Instance; var gm = Singleton<GameManager>.Instance;
+                for (int i = 0; i < lm.levelAssets.Count; i++)
+                {
+                    var a = lm.levelAssets[i];
+                    if (a == null || a.complexity == LevelAsset.Complexity.Tutorial) continue;
+                    if (!a.supportedMatchTypes.Contains(SettingsManager.MatchType.DeathMatch)) continue;
+                    if (!gm.IsDLCUnlocked(a.requiredDLC)) continue;
+                    res.Add(i);
+                }
+            }
+            catch (Exception e) { Plugin.Log.LogWarning("EligibleMaps: " + e.Message); }
+            return res;
         }
 
-        public static void SetMyPick(int pick)
+        public static LevelAsset MapAsset(int idx)
         {
-            MyPick = pick;
-            if (Client.InRoom) Client.SendReliable(new ByteWriter(4).U8(Msg.Pick).U8(pick & 0xFF));
-            Picks[LocalSlot] = pick;
+            var lm = Singleton<LevelManager>.Instance;
+            return idx >= 0 && idx < lm.levelAssets.Count ? lm.levelAssets[idx] : null;
         }
+
+        public static string MapName(int idx)
+        {
+            if (idx < 0) return "Random";
+            var a = MapAsset(idx);
+            if (a == null) return "Random";
+            try { string loc = a.levelName; if (!string.IsNullOrEmpty(loc)) return loc; } catch (Exception) { }
+            var n = Pretty(a.name);
+            return n.StartsWith("Level ") ? n.Substring(6) : n;
+        }
+
+        public static void HostSetMap(int idx)
+        {
+            if (!IsHost || InMatch) return;
+            MapChoice = idx;
+            SendMap();
+            BotsChanged?.Invoke();
+        }
+
+        private static void SendMap() { Client.SendReliable(new ByteWriter(4).U8(Msg.Map).U16(MapChoice < 0 ? 0xFFFF : MapChoice)); }
 
         private static void BeginMatch(MatchStartMsg m)
         {
@@ -299,6 +473,7 @@ namespace BFOnline.Game
                 sm.numPlayers = m.Players.Count - sm.numBots;
                 sm.showcaseMode = false;
 
+                HostDlc = m.HostDlc;
                 MatchSeed = RoundSeed = m.Seed;
                 Names.Clear();
                 NetBySlot.Clear();
@@ -306,7 +481,10 @@ namespace BFOnline.Game
                 foreach (var bs in m.Players) if (bs.IsBot) BotSlots.Add(bs.Slot);
                 _pendingContinueSeed = null;
 
+                ClearLobbyCharacters();
+                SaveLobbySlots(lobby);
                 lobby.ResetAllPlayers();
+                _abortSent = false;
                 var bySlot = new Dictionary<int, RosterSpec>();
                 foreach (var p in m.Players) bySlot[p.Slot] = p;
 
@@ -318,7 +496,7 @@ namespace BFOnline.Game
                         up.rewiredPlayer = null;           // CreatePlayer then uses Rewired player 0; remote slots are re-wired in our patch
                         up.playerType = spec.IsBot ? PlayerType.Bot : PlayerType.Human;
                         up.team = spec.Team;
-                        up.character = lobby.characterGridCells[spec.Cell].currentCharacter;
+                        up.character = MakeCharacter(spec.Type, spec.Hat);
                         up.readyState = UILobbyPlayer.ReadyState.Ready;
                         Names[spec.Slot] = spec.Name;
                     }
@@ -638,7 +816,7 @@ namespace BFOnline.Game
 
         public static void HostAbortMatch()
         {
-            if (IsHost && InMatch) Client.SendReliable(new ByteWriter(2).U8(Msg.MatchAbort));
+            if (IsHost && InMatch && !_abortSent) { _abortSent = true; Client.SendReliable(new ByteWriter(2).U8(Msg.MatchAbort)); }
             LocalQuitToMenu();
         }
 
@@ -653,12 +831,39 @@ namespace BFOnline.Game
         public static void OnMatchEnded()
         {
             if (!InMatch) return;
+            // If the host leaves the match by any route (menu buttons, Quit...), nobody else can carry on: end it for everyone.
+            if (IsHost && !_abortSent) { _abortSent = true; Client.SendReliable(new ByteWriter(2).U8(Msg.MatchAbort)); }
             InMatch = false;
             NetBySlot.Clear(); HostedBots.Clear(); BotSlots.Clear();
             _pendingContinueSeed = null;
+            ClearLobbyCharacters();
+            RestoreLobbySlots();
             if (IsHost) Client.SetInMatch(false);
             BFOnline.Menu.OnlineUi.OnMatchStateChanged(false);
             Say("Match ended");
+        }
+
+        private static bool _abortSent;
+
+        // ---- rematch: the match-end screen's Rematch button restarts for everyone, driven by the host ----
+        private static float _rematchAt = -1f;
+
+        /// <summary>Prefix of UIMenuMatchEnd.UIResponse_Rematch. Returns true if the normal (local) rematch should run.</summary>
+        public static bool OnRematchPressed()
+        {
+            if (!InMatch) return true;
+            if (!IsHost) { Say("Only the host can start a rematch"); return false; }
+            _rematchAt = Time.unscaledTime + 2f;       // start again once everyone is back at the menu
+            HostAbortMatch();
+            return false;
+        }
+
+        private static void TickRematch()
+        {
+            if (_rematchAt < 0f || InMatch || !IsHost || Time.unscaledTime < _rematchAt) return;
+            if (!CanStartHere(out _)) { if (Time.unscaledTime > _rematchAt + 8f) _rematchAt = -1f; return; }
+            _rematchAt = -1f;
+            HostStartMatch();
         }
 
         // ================================================================= room / messages
@@ -667,10 +872,12 @@ namespace BFOnline.Game
         {
             Names.Clear();
             foreach (var e in Client.Roster) Names[e.Slot] = e.Name;
-            if (Client.InRoom && !Picks.ContainsKey(Client.Slot)) SetMyPick(MyPick == 0 ? Client.Slot : MyPick);
-            if (!Client.InRoom) Bots.Clear();
-            else if (IsHost) { if (Bots.Count > 0) BroadcastBots(); }
-            else if (Client.HostSlot < 0) Bots.Clear();
+            if (!Client.InRoom) { Bots.Clear(); MapChoice = -1; return; }
+
+            // Newcomers can't know what was said before they joined, so everyone re-announces on every roster change.
+            Picks[Client.Slot] = Me;
+            SendMyPick();
+            if (IsHost) { SendMap(); if (Bots.Count > 0) BroadcastBots(); }
         }
 
         private static void OnReliable(int slot, byte[] data)
@@ -697,15 +904,20 @@ namespace BFOnline.Game
                     if (InMatch) { Say("Host ended the match"); LocalQuitToMenu(); }
                     break;
                 case Msg.Pick:
-                    int pick = r.U8();
-                    if (r.Ok) { Picks[slot] = pick; BotsChanged?.Invoke(); }
+                    var pk = new CharPick(r.U16(), r.U16());
+                    if (r.Ok) { Picks[slot] = pk; BotsChanged?.Invoke(); }
                     break;
                 case Msg.Bots:
                     if (slot != Client.HostSlot) return;
                     int nb = r.U8();
-                    var list = new List<int>();
-                    for (int i = 0; i < nb && r.Ok; i++) list.Add(r.U8());
+                    var list = new List<CharPick>();
+                    for (int i = 0; i < nb && r.Ok; i++) list.Add(new CharPick(r.U16(), r.U16()));
                     if (r.Ok) { Bots.Clear(); Bots.AddRange(list); BotsChanged?.Invoke(); }
+                    break;
+                case Msg.Map:
+                    if (slot != Client.HostSlot) return;
+                    int mv = r.U16();
+                    if (r.Ok) { MapChoice = mv == 0xFFFF ? -1 : mv; BotsChanged?.Invoke(); }
                     break;
             }
         }

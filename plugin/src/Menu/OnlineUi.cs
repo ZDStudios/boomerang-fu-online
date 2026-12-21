@@ -30,6 +30,11 @@ namespace BFOnline.Menu
         private static Sprite _panelSprite;
 
         public static bool IsOpen { get; private set; }
+        /// <summary>True while the game's own character screen is open for choosing our online character.</summary>
+        public static bool Selecting { get; private set; }
+        private static string _selectReturn;
+        private static float _readyAt = -1f;
+        private static UIMenuLobby _lobby;
         public static bool BypassStart;
         private static string _page = "";
         private static readonly List<Selectable> Sel = new List<Selectable>();
@@ -125,6 +130,7 @@ namespace BFOnline.Menu
         /// <summary>Per-frame housekeeping from OnlineRuntime.Update.</summary>
         public static void Tick()
         {
+            if (IsOpen && Selecting) { SelectTick(); return; }
             if (!IsOpen)
             {
                 // After a match, return to the lobby screen once the Main menu is showing again.
@@ -147,10 +153,61 @@ namespace BFOnline.Menu
             }
         }
 
+        // ---------------------------------------------------------------- the game's own character screen
+
+        /// <summary>Opens the real lobby screen (grid, hats, alt characters, DLC locks) so you pick exactly as you would locally.</summary>
+        private static void OpenCharacterSelect()
+        {
+            var ui = Singleton<UIManager>.Instance;
+            _lobby = ui.GetMenu(UIMenuBase.MenuType.Lobby) as UIMenuLobby;
+            if (_lobby == null) { SetStatus("Couldn't open the character screen", true); return; }
+            Selecting = true; _selectReturn = _page; _readyAt = -1f;
+            SetNav(true);
+            ui.PushMenu(_lobby);
+            _lobby.ResetAllPlayers();
+            try
+            {
+                var sb = new System.Text.StringBuilder("character screen slots:");
+                foreach (var up in _lobby.uiPlayers)
+                    sb.Append(" [").Append(up.playerID).Append(' ').Append(up.readyState).Append(' ').Append(up.inputDevice).Append(" active=").Append(up.gameObject.activeSelf)
+                      .Append(" rw=").Append(up.rewiredPlayer != null ? up.rewiredPlayer.id.ToString() : "null").Append(']');
+                Plugin.Log.LogInfo(sb.ToString());
+            }
+            catch (Exception) { }
+        }
+
+        private static void SelectTick()
+        {
+            var ui = Singleton<UIManager>.Instance;
+            if (ui.GetCurrentMenu() != _lobby) { FinishSelect(); return; }   // the player backed out, or we closed it
+
+            UILobbyPlayer ready = null;
+            foreach (var up in _lobby.uiPlayers)
+                if (up.readyState == UILobbyPlayer.ReadyState.Ready && up.playerType == PlayerType.Human && up.character != null) { ready = up; break; }
+            if (ready == null) { _readyAt = -1f; return; }
+
+            // Let the game's "ready" pop play for a moment, then take the choice and go back.
+            if (_readyAt < 0f) _readyAt = Time.unscaledTime + 0.9f;
+            if (Time.unscaledTime < _readyAt) return;
+            _readyAt = -1f;
+            Online.SetMyChar(new CharPick((int)ready.character.characterType, (int)ready.character.equippedHat));
+            _lobby.UIResponse_Close();
+        }
+
+        private static void FinishSelect()
+        {
+            Selecting = false; _readyAt = -1f;
+            if (!IsOpen || _main == null) return;
+            _mainContent.gameObject.SetActive(false);
+            _content.gameObject.SetActive(true);
+            SetDlcTextHidden(true);
+            Go(string.IsNullOrEmpty(_selectReturn) ? "lobbies" : _selectReturn, true);
+        }
+
         private static void HardReset()
         {
             if (!IsOpen) return;
-            IsOpen = false; _page = ""; _typing = false;
+            IsOpen = false; _page = ""; _typing = false; Selecting = false;
             SetNav(true);
             try { ClearPage(); } catch { }
             SetDlcTextHidden(false);
@@ -257,6 +314,7 @@ namespace BFOnline.Menu
                 case "create": PageCreate(); break;
                 case "joincode": PageJoinCode(); break;
                 case "room": PageRoom(); break;
+                case "map": PageMap(); break;
             }
             FinishPage(animate, keep);
         }
@@ -277,6 +335,7 @@ namespace BFOnline.Menu
                 case "browse":
                 case "create":
                 case "joincode": Go("lobbies", true); break;
+                case "map": Go("room", true); break;
                 case "room": break; // leaving a lobby is deliberate: use the Leave button
             }
         }
@@ -368,7 +427,7 @@ namespace BFOnline.Menu
             var c = Online.Client;
             Title("Lobbies");
             _status = Label(_statusText.Length > 0 ? _statusText : "Connected" + (c.UdpReady ? "  -  " + Mathf.RoundToInt(c.RttMs) + " ms" : ""), 38, error: _statusError);
-            CharacterSpinner();
+            CharacterButton();
             Button("Browse public lobbies", () => { Online.Client.ListRooms(); _nextListPoll = Time.unscaledTime + 2f; Go("browse", true); });
             Button("Create lobby", () => { _lobbyName = _name + "'s lobby"; Go("create", true); });
             Button("Join with code", () => Go("joincode", true));
@@ -436,20 +495,108 @@ namespace BFOnline.Menu
             BuildRoster();
             if (!Online.InMatch)
             {
-                CharacterSpinner();
+                CharacterButton();
                 if (c.IsHost)
                 {
+                    // Map: opens the picker page (preview images + Random)
+                    var mapAsset = Online.MapAsset(Online.MapChoice);
+                    var mapBtn = Button("Map: " + Online.MapName(Online.MapChoice), () => Go("map", true));
+                    if (mapAsset != null && mapAsset.mapSprite != null) AddPortrait(mapBtn.transform, mapAsset.mapSprite);
+
+                    // Bots: Right adds one, Left removes one (or press to add)
                     int total = c.Roster.Count + Online.Bots.Count;
                     int cap = Mathf.Min(c.MaxPlayers, 8);
-                    Button("Add bot", () => Online.HostAddBot(), interactable: total < cap);
-                    Button("Remove bot", () => Online.HostRemoveBot(), interactable: Online.Bots.Count > 0);
+                    TextMeshProUGUI botText = null;
+                    var botBtn = Spinner("Bots: " + Online.Bots.Count, null, step =>
+                    {
+                        if (step > 0) Online.HostAddBot(); else Online.HostRemoveBot();
+                    });
+                    botText = botBtn.GetComponentInChildren<TextMeshProUGUI>(true);
+                    botBtn.interactable = true;
+
                     string why;
                     bool can = total >= 2 && Online.CanStartHere(out why);
                     Button(total >= 2 ? "Start match" : "Start match (need 2+)", () => Online.HostStartMatch(), interactable: can);
                 }
-                else Label("Waiting for the host to start...", 40);
+                else
+                {
+                    Label("Map: " + Online.MapName(Online.MapChoice) + "   -   waiting for the host", 38);
+                }
             }
             Button("Leave lobby", () => { if (Online.InMatch) Online.LocalQuitToMenu(); c.LeaveRoom(); Go("lobbies", true); });
+        }
+
+        // ---------------------------------------------------------------- map picker
+
+        private static Image _mapImage;
+        private static TextMeshProUGUI _mapCaption, _mapQuestion;
+
+        private static void PageMap()
+        {
+            Title("Choose the map");
+            var options = new List<int> { -1 };
+            options.AddRange(Online.EligibleMaps());
+
+            BuildMapPreview();
+            Action refreshPreview = () => UpdateMapPreview(Online.MapChoice);
+
+            TextMeshProUGUI txt = null;
+            var spin = Spinner("", null, step =>
+            {
+                int pos = options.IndexOf(Online.MapChoice); if (pos < 0) pos = 0;
+                pos = ((pos + step) % options.Count + options.Count) % options.Count;
+                Online.HostSetMap(options[pos]);              // also tells everyone in the lobby
+                txt.text = "<  " + Online.MapName(options[pos]) + "  >";
+                refreshPreview();
+            });
+            txt = spin.GetComponentInChildren<TextMeshProUGUI>(true);
+            txt.text = "<  " + Online.MapName(Online.MapChoice) + "  >";
+            refreshPreview();
+            Button("Random every round", () =>
+            {
+                Online.HostSetMap(-1); txt.text = "<  Random  >"; refreshPreview();
+            });
+            Button("Done", () => Go("room", true));
+        }
+
+        private static void BuildMapPreview()
+        {
+            var go = new GameObject("OnlineMapPreview", typeof(RectTransform), typeof(Image), typeof(VerticalLayoutGroup), typeof(ContentSizeFitter));
+            go.transform.SetParent(_wrapper, false);
+            _roster = (RectTransform)go.transform;    // reuse the left-hand panel slot so it is cleaned up and animated like the roster
+            _roster.anchorMin = _roster.anchorMax = new Vector2(0f, 0.5f);
+            _roster.pivot = new Vector2(0f, 0.5f);
+            _roster.anchoredPosition = new Vector2(90f, -70f);
+            _roster.sizeDelta = new Vector2(760f, 0f);
+            var bg = go.GetComponent<Image>(); bg.sprite = _panelSprite; bg.type = Image.Type.Sliced; bg.color = new Color(0.07f, 0.16f, 0.2f, 0.7f); bg.raycastTarget = false;
+            var v = go.GetComponent<VerticalLayoutGroup>();
+            v.spacing = 12; v.padding = new RectOffset(26, 26, 26, 22); v.childAlignment = TextAnchor.UpperCenter;
+            v.childControlWidth = true; v.childControlHeight = true; v.childForceExpandWidth = true; v.childForceExpandHeight = false;
+            go.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
+
+            var frame = new GameObject("Frame", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
+            frame.transform.SetParent(go.transform, false);
+            var fi = frame.GetComponent<Image>(); fi.sprite = _panelSprite; fi.type = Image.Type.Sliced; fi.color = new Color(0.95f, 0.93f, 0.88f, 1f); fi.raycastTarget = false;
+            var fle = frame.GetComponent<LayoutElement>(); fle.preferredWidth = 708; fle.preferredHeight = 398; fle.minHeight = 398;
+
+            var imgGo = new GameObject("Map", typeof(RectTransform), typeof(Image));
+            imgGo.transform.SetParent(frame.transform, false);
+            var ir = (RectTransform)imgGo.transform; ir.anchorMin = Vector2.zero; ir.anchorMax = Vector2.one; ir.offsetMin = new Vector2(12, 12); ir.offsetMax = new Vector2(-12, -12);
+            _mapImage = imgGo.GetComponent<Image>(); _mapImage.preserveAspect = true; _mapImage.raycastTarget = false;
+
+            _mapQuestion = MakeText(frame.transform, "?", 200, Ink, false, TextAlignmentOptions.Center);
+            Stretch((RectTransform)_mapQuestion.transform, 0, 0, 0, 0);
+
+            _mapCaption = MakeText(go.transform, "", 46, Cream, false, TextAlignmentOptions.Center);
+        }
+
+        private static void UpdateMapPreview(int idx)
+        {
+            var a = Online.MapAsset(idx);
+            bool has = idx >= 0 && a != null && a.mapSprite != null;
+            if (_mapImage != null) { _mapImage.sprite = has ? a.mapSprite : null; _mapImage.enabled = has; }
+            if (_mapQuestion != null) _mapQuestion.gameObject.SetActive(!has);
+            if (_mapCaption != null) _mapCaption.text = idx < 0 ? "A different map every round" : Online.MapName(idx);
         }
 
         // ---------------------------------------------------------------- roster panel
@@ -470,36 +617,49 @@ namespace BFOnline.Menu
             v.childControlWidth = true; v.childControlHeight = true; v.childForceExpandWidth = true; v.childForceExpandHeight = false;
             go.GetComponent<ContentSizeFitter>().verticalFit = ContentSizeFitter.FitMode.PreferredSize;
 
+            var seen = new HashSet<int>();
             foreach (var e in c.Roster.OrderBy(x => x.Slot))
             {
-                int pick = Online.Picks.ContainsKey(e.Slot) ? Online.Picks[e.Slot] : e.Slot;
-                Chip(_roster, e.Name, e.Slot == c.HostSlot ? "HOST" : (e.Slot == c.Slot ? "YOU" : ""), pick);
+                var pick = Online.PickFor(e.Slot);
+                bool dup = !seen.Add(pick.Type);
+                Chip(_roster, e.Name, e.Slot == c.HostSlot ? "HOST" : (e.Slot == c.Slot ? "YOU" : ""), pick, dup);
             }
-            for (int i = 0; i < Online.Bots.Count; i++) Chip(_roster, "Bot " + (i + 1), "BOT", Online.Bots[i]);
+            for (int i = 0; i < Online.Bots.Count; i++)
+            {
+                bool dup = !seen.Add(Online.Bots[i].Type);
+                Chip(_roster, "Bot " + (i + 1), "BOT", Online.Bots[i], dup);
+            }
             _roster.gameObject.SetActive(true);
         }
 
-        private static void Chip(RectTransform parent, string name, string tag, int pick)
+        private static void Chip(RectTransform parent, string name, string tag, CharPick pick, bool duplicate)
         {
             var go = new GameObject("Chip", typeof(RectTransform), typeof(Image), typeof(HorizontalLayoutGroup));
             go.transform.SetParent(parent, false);
-            var cell = Online.CellFor(pick);
             var img = go.GetComponent<Image>(); img.sprite = _panelSprite; img.type = Image.Type.Sliced; img.raycastTarget = false;
-            img.color = cell != null ? cell.backgroundColorCharacter : Teal;
+            img.color = Online.ColorOf(pick);
             var h = go.GetComponent<HorizontalLayoutGroup>();
             h.padding = new RectOffset(14, 22, 6, 6); h.spacing = 16; h.childAlignment = TextAnchor.MiddleLeft;
             h.childControlWidth = true; h.childControlHeight = true; h.childForceExpandWidth = false; h.childForceExpandHeight = false;
 
             var portrait = new GameObject("Portrait", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
             portrait.transform.SetParent(go.transform, false);
-            var pi = portrait.GetComponent<Image>(); pi.sprite = cell != null && cell.currentCharacter != null ? cell.currentCharacter.lobbySpriteIdle : null; pi.preserveAspect = true; pi.raycastTarget = false;
+            var pi = portrait.GetComponent<Image>(); pi.sprite = Online.SpriteOf(pick); pi.preserveAspect = true; pi.raycastTarget = false;
             pi.enabled = pi.sprite != null;
             var le = portrait.GetComponent<LayoutElement>(); le.preferredWidth = 92; le.preferredHeight = 92; le.minWidth = 92; le.minHeight = 92;
 
-            var t = MakeText(go.transform, name, 46, Ink, false, TextAlignmentOptions.MidlineLeft);
-            t.GetComponent<RectTransform>().sizeDelta = new Vector2(0, 0);
-            var tle = t.gameObject.AddComponent<LayoutElement>(); tle.flexibleWidth = 1;
-            if (!string.IsNullOrEmpty(tag)) MakeText(go.transform, tag, 30, new Color(Ink.r, Ink.g, Ink.b, 0.7f), false, TextAlignmentOptions.MidlineRight);
+            // name on top, character (+ hat) underneath
+            var col = new GameObject("Names", typeof(RectTransform), typeof(VerticalLayoutGroup), typeof(LayoutElement));
+            col.transform.SetParent(go.transform, false);
+            var vl = col.GetComponent<VerticalLayoutGroup>(); vl.childAlignment = TextAnchor.MiddleLeft; vl.spacing = -4;
+            vl.childControlWidth = true; vl.childControlHeight = true; vl.childForceExpandWidth = true; vl.childForceExpandHeight = false;
+            col.GetComponent<LayoutElement>().flexibleWidth = 1;
+            MakeText(col.transform, name, 44, Ink, false, TextAlignmentOptions.MidlineLeft);
+            string sub = Online.NameOf(pick) + (pick.Hat != 0 ? "  +  " + Online.HatNameOf(pick) : "");
+            MakeText(col.transform, sub, 28, new Color(Ink.r, Ink.g, Ink.b, 0.75f), false, TextAlignmentOptions.MidlineLeft);
+
+            string right = duplicate ? "SWAPPED" : tag;
+            if (!string.IsNullOrEmpty(right)) MakeText(go.transform, right, 28, duplicate ? new Color(0.62f, 0.1f, 0.12f) : new Color(Ink.r, Ink.g, Ink.b, 0.7f), false, TextAlignmentOptions.MidlineRight);
         }
 
         // ---------------------------------------------------------------- building blocks
@@ -568,6 +728,7 @@ namespace BFOnline.Menu
 
         private static void AddPortrait(Transform button, Sprite icon)
         {
+            if (icon == null) return;
             var go = new GameObject("Portrait", typeof(RectTransform), typeof(Image), typeof(LayoutElement));
             go.transform.SetParent(button, false);
             go.transform.SetAsFirstSibling();
@@ -577,38 +738,13 @@ namespace BFOnline.Menu
             if (hl != null) { hl.spacing = 14; hl.childControlWidth = true; hl.childControlHeight = true; }
         }
 
-        private static void CharacterSpinner()
+        /// <summary>Shows your character + hat and opens the game's own character screen when pressed.</summary>
+        private static void CharacterButton()
         {
-            int count = Math.Max(1, Online.UnlockedCount());
-            UIButton btn = null;
-            Action refresh = null;
-            btn = Spinner(Pretty(Online.CharacterName(Online.MyPick)), Online.CharacterSprite(Online.MyPick), step =>
-            {
-                Online.SetMyPick(((Online.MyPick + step) % count + count) % count);
-                refresh();
-                if (_page == "room") BuildRosterOnly();
-            });
-            refresh = () =>
-            {
-                var t = btn.GetComponentInChildren<TextMeshProUGUI>(true);
-                t.text = "<  " + Pretty(Online.CharacterName(Online.MyPick)) + "  >";
-                var p = btn.transform.Find("Portrait");
-                if (p != null) p.GetComponent<Image>().sprite = Online.CharacterSprite(Online.MyPick);
-            };
-            refresh();
-        }
-
-        private static void BuildRosterOnly()
-        {
-            if (_roster == null) return;
-            // update chips in place (keeps selection/animation state)
-            Object.DestroyImmediate(_roster.gameObject); _roster = null;
-            BuildRoster();
-        }
-
-        private static string Pretty(string s)
-        {
-            return Regex.Replace(s ?? "", "(?<=[a-z])(?=[A-Z])", " ");
+            var me = Online.Me;
+            string label = Online.NameOf(me) + (me.Hat != 0 ? "  +  " + Online.HatNameOf(me) : "");
+            var b = Button(label, OpenCharacterSelect, size: 46f);
+            AddPortrait(b.transform, Online.SpriteOf(me));
         }
 
         // ---------------------------------------------------------------- text input

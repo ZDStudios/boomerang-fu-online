@@ -10,7 +10,7 @@ using UnityEngine;
 
 namespace BFOnline
 {
-    [BepInPlugin(Guid, "Boomerang Fu Online", "0.1.0")]
+    [BepInPlugin(Guid, "Boomerang Fu Online", "0.3.0")]
     public sealed class Plugin : BaseUnityPlugin
     {
         public const string Guid = "com.bfonline.relay";
@@ -21,6 +21,7 @@ namespace BFOnline
         public static ConfigEntry<int> ScoreGoal;
         public static ConfigEntry<float> RoundEndSeconds;
         public static ConfigEntry<bool> DumpUi;
+        public static ConfigEntry<int> LastCharacter, LastHat;
 
         private void Awake()
         {
@@ -32,6 +33,8 @@ namespace BFOnline
             ScoreGoal = Config.Bind("Match", "ScoreGoal", 5, "Rounds needed to win (host's value is used)");
             RoundEndSeconds = Config.Bind("Match", "RoundEndSeconds", 4f, "Host auto-continues this long after the score screen appears");
 
+            LastCharacter = Config.Bind("Profile", "Character", -1, "Your last chosen character (set from the character screen)");
+            LastHat = Config.Bind("Profile", "Hat", 0, "Your last chosen hat");
             DumpUi = Config.Bind("Debug", "DumpUi", false, "Developer: write the game's UI hierarchy to BepInEx\\ui-dump.txt once the menus exist");
             ApplyPatches();
             Online.Init();

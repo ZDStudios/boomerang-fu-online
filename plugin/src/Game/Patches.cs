@@ -70,7 +70,30 @@ namespace BFOnline
     [HarmonyPatch(typeof(LevelManager), nameof(LevelManager.BuildMatchPlaylist))]
     internal static class Patch_BuildPlaylist
     {
-        private static void Prefix() { if (Online.InMatch) Online.SeedAllRandoms(Online.MatchSeed); }
+        private static void Prefix() { if (Online.InMatch) { Online.SeedAllRandoms(Online.MatchSeed); Online.PlaylistBuilding = true; } }
+        private static void Postfix() { Online.PlaylistBuilding = false; }
+        private static System.Exception Finalizer(System.Exception __exception) { Online.PlaylistBuilding = false; return __exception; }
+    }
+
+    /// <summary>While the playlist is built, a machine behaves as if it owned the host's DLC, so everyone gets the same maps.</summary>
+    [HarmonyPatch(typeof(GameManager), nameof(GameManager.IsDLCUnlocked))]
+    internal static class Patch_DlcForPlaylist
+    {
+        private static void Postfix(DownloadableContentID dlcID, ref bool __result)
+        {
+            if (Online.PlaylistBuilding) __result = dlcID == DownloadableContentID.None || Online.HostDlc.Contains((int)dlcID);
+        }
+    }
+
+    /// <summary>The real character screen is reused for online character selection; bots are managed in our lobby instead.</summary>
+    [HarmonyPatch(typeof(UIMenuLobby), nameof(UIMenuLobby.AddBot))]
+    internal static class Patch_LobbyAddBot
+    {
+        private static bool Prefix(ref bool __result)
+        {
+            if (!BFOnline.Menu.OnlineUi.Selecting) return true;
+            __result = false; return false;
+        }
     }
 
     /// <summary>Same seed per round => same level setup / spawn assignment.</summary>
@@ -119,6 +142,13 @@ namespace BFOnline
 
     [HarmonyPatch(typeof(Player), "ThrowDisc")]
     internal static class Patch_BotThrow { private static void Postfix(Player __instance, bool __result) { if (__result) Online.OnBotAction(__instance, 2); } }
+
+    /// <summary>"Rematch" online means: the host restarts the match for everybody.</summary>
+    [HarmonyPatch(typeof(UIMenuMatchEnd), nameof(UIMenuMatchEnd.UIResponse_Rematch))]
+    internal static class Patch_Rematch
+    {
+        private static bool Prefix() { return Online.OnRematchPressed(); }
+    }
 
     [HarmonyPatch(typeof(UIManager), nameof(UIManager.QuitMatch))]
     internal static class Patch_QuitMatch
